@@ -117,8 +117,8 @@ pub async fn profile(req: Request<Body>) -> Result<Response<Body>, String> {
 
 /// Reddit gives no flag for users who hide their history; the listing is simply empty.
 /// An empty first page (no `after`/`before` cursor) is the only anonymous signal.
-fn history_hidden(_listing_empty: bool, _path: &str) -> bool {
-	false
+fn history_hidden(listing_empty: bool, path: &str) -> bool {
+	listing_empty && param(path, "after").is_none() && param(path, "before").is_none()
 }
 
 // USER

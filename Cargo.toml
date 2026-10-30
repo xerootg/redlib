@@ -67,6 +67,16 @@ clearurls = "0.0.7"
 syntect = { version = "5.3.0", default-features = false, features = ["default-syntaxes", "html", "regex-fancy", "parsing"] }
 lru = "0.19"
 zstd = "0.14"
+# OIDC: RS256 ID-token verification against the provider's JWKS, and HS256
+# signing of our own stateless session/transaction cookies.
+jsonwebtoken = "9.3.1"
+# CIDR matching for the auth-bypass allowlist and the trusted-proxy list.
+ipnet = "2.12.2"
+# CSPRNG for PKCE verifiers, state, and nonces. `fastrand` is already a
+# dependency but is not cryptographically secure, so it must not be used here.
+getrandom = "0.2.17"
+# PKCE S256 challenges and session-key derivation.
+sha2 = "0.10.9"
 
 [features]
 # mimalloc as the global allocator: faster than musl's malloc under load, holds more memory.

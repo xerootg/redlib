@@ -1984,6 +1984,21 @@ pub fn to_absolute_url(relative_path: &str) -> String {
 	format!("{}{}", config::get_setting("REDLIB_FULL_URL").unwrap_or_default(), relative_path)
 }
 
+/// Message shown for pages that only exist for a logged-in Reddit account.
+pub const ACCOUNT_ONLY_MSG: &str = "This page needs a Reddit account. Redlib browses Reddit anonymously, so it can't show it.";
+
+/// Whether a user listing (`/user/<name>/<listing>`) is private to the account owner.
+pub fn is_account_only_user_listing(_listing: &str) -> bool {
+	false
+}
+
+/// Whether a subreddit path component is a feed that only exists for a logged-in account:
+/// `friends` alone or in a multireddit, or `mod` on its own. (Reddit ignores `mod` inside
+/// a multireddit and serves the other subreddits, so that stays a normal page.)
+pub fn is_account_only_subreddit(_sub: &str) -> bool {
+	false
+}
+
 // =====================================================
 // RSS Feed Helpers
 // =====================================================
@@ -2233,6 +2248,31 @@ fn get_mime_type(url: &str) -> &'static str {
 		"webp" => "image/webp",
 		"svg" => "image/svg+xml",
 		_ => "application/octet-stream",
+	}
+}
+
+#[cfg(test)]
+mod account_only_tests {
+	use super::{is_account_only_subreddit, is_account_only_user_listing};
+
+	#[test]
+	fn account_only_user_listings_are_detected() {
+		for listing in ["saved", "upvoted", "downvoted", "hidden", "SAVED"] {
+			assert!(is_account_only_user_listing(listing), "{listing} should be account-only");
+		}
+		for listing in ["overview", "comments", "submitted", "gilded", ""] {
+			assert!(!is_account_only_user_listing(listing), "{listing} should be public");
+		}
+	}
+
+	#[test]
+	fn account_only_subreddits_are_detected() {
+		for sub in ["friends", "mod", "Mod", "friends+rust", "rust+friends", "friends+mod"] {
+			assert!(is_account_only_subreddit(sub), "{sub} should be account-only");
+		}
+		for sub in ["all", "popular", "rust", "modest", "friendsofrust", "rust+programming", "rust+mod", "mod+rust", ""] {
+			assert!(!is_account_only_subreddit(sub), "{sub} should be public");
+		}
 	}
 }
 

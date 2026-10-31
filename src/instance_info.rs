@@ -87,7 +87,18 @@ pub struct InstanceInfo {
 	config: Config,
 }
 
-/// The settings `/info.json` publishes. See `serialize_public_config`.
+/// The settings `/info.json` publishes, by their config keys.
+///
+/// This is an allowlist on purpose. `/info.json` is public, and `Config` also
+/// holds credentials, so a setting is only published once it is named here.
+/// A setting added later (a new credential, or a carried branch's OIDC or MCP
+/// settings) stays out of `/info.json` until someone adds it to this list, and
+/// `skip_serializing` on the field is a second line of defense, not the only
+/// one. Settings that say nothing useful to visitors (listener address and
+/// port, HSTS, IPv4/IPv6-only) are left off as well.
+///
+/// The HTML `/info` page lists the settings it shows by hand in `to_table`, so
+/// it is an allowlist already.
 const PUBLIC_CONFIG_KEYS: &[&str] = &[
 	"REDLIB_SFW_ONLY",
 	"REDLIB_DEFAULT_THEME",
@@ -116,7 +127,6 @@ const PUBLIC_CONFIG_KEYS: &[&str] = &[
 	"REDLIB_ENABLE_SCRAPE_FALLBACK",
 	"REDLIB_ENABLE_GQL",
 	"REDLIB_SCRAPE_COMMENT_PREFETCH",
-	"REDLIB_GQL_FEED_REQUESTS",
 	"REDLIB_FULL_URL",
 	"REDLIB_DEFAULT_REMOVE_DEFAULT_FEEDS",
 	"REDLIB_SOURCE_URL",
@@ -124,6 +134,12 @@ const PUBLIC_CONFIG_KEYS: &[&str] = &[
 	"REDLIB_DEFAULT_CLEAN_URLS",
 	"REDLIB_DEFAULT_POSTS_PER_PAGE",
 	"REDLIB_DEFAULT_MAX_COMMENT_THREAD_DEPTH",
+	"REDLIB_DEFAULT_MORE_REPLIES_NEW_PAGE",
+	"REDLIB_DEFAULT_LIGHT_THEME",
+	"REDLIB_DEFAULT_DARK_THEME",
+	"REDLIB_DEFAULT_SHARE_LINK",
+	"REDLIB_STALE_CACHE_MB",
+	"REDLIB_STALE_CACHE_MAX_AGE",
 	"REDLIB_ENDPOINTS",
 	"REDLIB_ENDPOINTS_POST",
 	"REDLIB_ENDPOINTS_COMMENTS",
@@ -137,14 +153,10 @@ const PUBLIC_CONFIG_KEYS: &[&str] = &[
 ];
 
 /// The `config` entries of `/info.json`: the settings named in
-/// `PUBLIC_CONFIG_KEYS` and nothing else.
-fn public_config_entries<T: Serialize>(config: &T) -> Vec<(String, serde_json::Value)> {
-	// Behavior-preserving seam: everything the config serializes.
-	let _ = PUBLIC_CONFIG_KEYS;
-	match serde_json::to_value(config) {
-		Ok(serde_json::Value::Object(map)) => map.into_iter().collect(),
-		_ => Vec::new(),
-	}
+/// `PUBLIC_CONFIG_KEYS` and nothing else, in that order.
+fn public_config_entries<T: Serialize>(config: &T) -> Vec<(&'static str, serde_json::Value)> {
+	let all = serde_json::to_value(config).unwrap_or_default();
+	PUBLIC_CONFIG_KEYS.iter().filter_map(|key| all.get(key).map(|value| (*key, value.clone()))).collect()
 }
 
 fn serialize_public_config<S: Serializer>(config: &Config, serializer: S) -> Result<S::Ok, S::Error> {
@@ -304,7 +316,7 @@ mod allowlist_tests {
 		let entries = public_config_entries(&config);
 		let json = serde_json::to_string(&entries).unwrap();
 		assert!(!json.contains("canary"), "a field nobody put on the allowlist leaked: {json}");
-		assert!(entries.iter().all(|(key, _)| PUBLIC_CONFIG_KEYS.contains(&key.as_str())));
+		assert!(entries.iter().all(|(key, _)| PUBLIC_CONFIG_KEYS.contains(key)));
 	}
 
 	#[test]

@@ -607,6 +607,12 @@ pub async fn proxy(req: HyperRequest<Body>, format: &str) -> Result<HyperRespons
 	// This is needed or Reddit will redirect us to a /media landing page that just renders the image.
 	builder = builder.header(wreq_header::ACCEPT, "*/*");
 
+	send_proxied(builder).await
+}
+
+/// Sends the upstream request of the media proxy and turns the answer into
+/// the response for the browser.
+async fn send_proxied(builder: wreq::RequestBuilder) -> Result<HyperResponse<Body>, String> {
 	builder
 		.send()
 		.await

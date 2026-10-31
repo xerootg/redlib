@@ -806,6 +806,21 @@ fn default_timeframe(sort: &str, query: &str) -> &'static str {
 	}
 }
 
+/// Audit finding #16: the quarantine wall is HTML and must declare its charset.
+#[cfg(test)]
+mod quarantine_charset_tests {
+	use super::quarantine;
+	use crate::body::Body;
+	use hyper::Request;
+
+	#[test]
+	fn quarantine_wall_declares_charset() {
+		let req = Request::builder().uri("/r/test").body(Body::empty()).unwrap();
+		let res = quarantine(&req, "test".to_string(), "quarantined");
+		assert_eq!(res.headers().get("content-type").and_then(|v| v.to_str().ok()), Some("text/html; charset=utf-8"));
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	#[tokio::test]

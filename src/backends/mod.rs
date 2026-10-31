@@ -329,7 +329,7 @@ static FETCH_CACHE: LazyLock<ByteCache<Fetched>> = LazyLock::new(|| ByteCache::n
 /// variations that no key can rule out.
 pub async fn fetch(path: String, quarantine: bool) -> Result<(Value, &'static str), String> {
 	let Some(path) = cache_key::fetch_key(&path) else {
-		return Err("Invalid URL: a path segment is too long".to_string());
+		return Err("Invalid URL: the path is too long".to_string());
 	};
 	let found = match fetch_fresh(path.clone(), quarantine).await {
 		Ok(found) => Ok(found),
@@ -349,6 +349,7 @@ pub async fn fetch(path: String, quarantine: bool) -> Result<(Value, &'static st
 /// (blocked, rate limited, down) rather than answered.
 async fn fetch_fresh(path: String, quarantine: bool) -> Fetched {
 	let key = format!("{quarantine} {}", cache_key::entry_key(&path));
+	let key_len = key.len();
 	if let Some(hit) = FETCH_CACHE.get(&key) {
 		return hit;
 	}
@@ -356,7 +357,7 @@ async fn fetch_fresh(path: String, quarantine: bool) -> Fetched {
 	let size = match &result {
 		Ok((json, _)) => value_size(json),
 		Err((msg, _)) => msg.len(),
-	};
+	} + key_len;
 	FETCH_CACHE.insert(key, result.clone(), size);
 	result
 }

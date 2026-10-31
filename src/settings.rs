@@ -591,6 +591,61 @@ pub async fn encoded_restore(req: Request<Body>) -> Result<Response<Body>, Strin
 	Ok(redirect(&url))
 }
 
+/// Hostile settings codes (audit finding 3).
+#[cfg(test)]
+mod bounds_tests {
+	use super::*;
+	use crate::utils::deflate_compress;
+
+	fn post(body: impl Into<Body>) -> Request<Body> {
+		Request::builder().method("POST").body(body.into()).unwrap()
+	}
+
+	/// Form body carrying `bytes` as a base2048(deflate(..)) settings code.
+	fn code_body(bytes: Vec<u8>) -> String {
+		let code = base2048::encode(&deflate_compress(bytes).unwrap());
+		form_urlencoded::Serializer::new(String::new()).append_pair("encoded_prefs", &code).finish()
+	}
+
+	/// The process must survive and answer with an error.
+	async fn assert_rejected(body: impl Into<Body>) {
+		let res = encoded_restore(post(body)).await;
+		assert!(res.is_err(), "hostile code was accepted: {:?}", res.map(|r| r.status()));
+	}
+
+	/// The audit's 12-byte payload: base2048(deflate(u64le(2^50))). Legacy bincode
+	/// takes the 2^50 as a String length and allocates it.
+	#[tokio::test]
+	async fn legacy_code_with_huge_length_prefix_is_rejected() {
+		assert_rejected("encoded_prefs=%D2%B4%C3%98%C2%BA%C8%A0%D2%99%E0%BC%8D").await;
+		assert_rejected(code_body((1u64 << 46).to_le_bytes().iter().copied().chain([b'x'; 16]).collect())).await;
+	}
+
+	/// 0xFF, revision 2, empty `available_themes`, then a `theme` length of 2^46
+	/// (revision varint: 0xFD marker + u64le). Allocated before any byte is read.
+	#[tokio::test]
+	async fn revisioned_code_with_huge_length_prefix_is_rejected() {
+		let mut bytes = vec![0xFF, 0x02, 0x00, 0xFD];
+		bytes.extend((1u64 << 46).to_le_bytes());
+		assert_rejected(code_body(bytes)).await;
+		// The same for the Vec length of available_themes.
+		let mut bytes = vec![0xFF, 0x02, 0xFD];
+		bytes.extend((1u64 << 46).to_le_bytes());
+		assert_rejected(code_body(bytes)).await;
+	}
+
+	#[tokio::test]
+	async fn a_normal_code_still_restores() {
+		let body = form_urlencoded::Serializer::new(String::new())
+			.append_pair("encoded_prefs", &Preferences::default().to_bincode_str().unwrap())
+			.finish();
+		let res = encoded_restore(post(body)).await.unwrap();
+		assert_eq!(res.status(), 302);
+		let res = set(post("theme=dark&layout=compact")).await.unwrap();
+		assert_eq!(res.status(), 302);
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;

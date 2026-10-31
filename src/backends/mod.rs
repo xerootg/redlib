@@ -17,6 +17,7 @@ mod score;
 pub mod scraped;
 pub mod stale;
 
+use crate::cache_key;
 use crate::config::get_setting;
 use crate::oauth::force_refresh_token;
 use crate::utils::param;
@@ -311,7 +312,15 @@ fn region(path: &str) -> Option<String> {
 
 /// Fetches `path` from the first backend that serves it, and names that backend.
 /// When Reddit refuses or fails, the last good response is served instead.
+///
+/// The caches are keyed on the path, so only the query parameters that change
+/// the answer are kept (see `cache_key`): anyone can add to a URL, and every
+/// variation would otherwise be a copy of the page in memory and a request to
+/// Reddit.
 pub async fn fetch(path: String, quarantine: bool) -> Result<(Value, &'static str), String> {
+	let Some(path) = cache_key::fetch_key(&path) else {
+		return Err("Invalid URL: a path segment is too long".to_string());
+	};
 	let found = match fetch_fresh(path.clone(), quarantine).await {
 		Ok(found) => Ok(found),
 		Err((msg, true)) => stale::load(&path, quarantine).ok_or(msg),

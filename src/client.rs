@@ -1674,6 +1674,7 @@ mod tests {
 		});
 		let mut builder = client
 			.post(crate::backends::gql::GQL_URL)
+			.version(wreq::Version::HTTP_11)
 			.header("X-APOLLO-OPERATION-NAME", "SubredditInfoByName")
 			.header("X-APOLLO-OPERATION-ID", crate::backends::gql::SUBREDDIT_INFO_HASH);
 		for (key, value) in headers.iter().filter(|(key, _)| !key.eq_ignore_ascii_case("content-type")) {

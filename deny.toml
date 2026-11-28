@@ -42,4 +42,10 @@ ignore = [
     # paste 1.0.15 comes in through v8, the `obscura` feature only, which the
     # deployed image does not build.
     { id = "RUSTSEC-2024-0436", reason = "paste 1.0.15 is unmaintained; obscura feature only, not in the deployed image" },
+    # humantime comes in through env_logger <- pretty_env_logger, which only
+    # formats log timestamps.
+    { id = "RUSTSEC-2026-0542", reason = "humantime is unmaintained; transitive via pretty_env_logger, formats log timestamps only" },
+    # chrono comes in through rss/atom_syndication and the date parsing next
+    # to them. RustSec names no replacement release to move to.
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; no patched release exists, used for feed and post dates" },
 ]

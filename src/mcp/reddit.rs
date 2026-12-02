@@ -1112,33 +1112,44 @@ pub async fn get_wiki(sub: &str, page: Option<&str>) -> Result<Value, String> {
 	}
 
 	match page.map(str::trim).filter(|p| !p.is_empty()) {
-		Some(page) => {
-			let res = get(format!("/r/{sub}/wiki/{page}.json?raw_json=1"), true).await?;
-
-			// A missing page comes back 200 with {"message": "Not Found",
-			// "reason": "PAGE_NOT_FOUND"} rather than an HTTP error. Without
-			// this check the projection below would happily emit
-			// content_md: null, which reads as "the page exists but is empty".
-			if let Some(reason) = str_of(&res, "reason") {
-				return Err(format!("wiki page {page:?} in r/{sub} is unavailable: {reason}"));
-			}
-
-			let d = res.get("data").unwrap_or(&res);
-			let content = str_of(d, "content_md").ok_or_else(|| format!("wiki page {page:?} in r/{sub} returned no content"))?;
-
-			Ok(json!({
-				"subreddit": sub,
-				"page": page,
-				"content_md": content,
-				"revision_date": num_of(d, "revision_date"),
-			}))
-		}
-		None => {
-			let res = get(format!("/r/{sub}/wiki/pages.json?raw_json=1"), true).await?;
-			let pages = res.get("data").cloned().unwrap_or(Value::Array(Vec::new()));
-			Ok(json!({ "subreddit": sub, "pages": pages }))
-		}
+		Some(page) => project_wiki_page(&sub, page, &get(format!("/r/{sub}/wiki/{page}.json?raw_json=1"), true).await?),
+		None => project_wiki_pages(&sub, &get(format!("/r/{sub}/wiki/pages.json?raw_json=1"), true).await?),
 	}
+}
+
+/// One wiki page. A session backend answers with Reddit's markdown; GraphQL
+/// only has the page rendered to HTML, so that is passed on under its own name.
+fn project_wiki_page(sub: &str, page: &str, res: &Value) -> Result<Value, String> {
+	// A missing page comes back 200 with {"message": "Not Found",
+	// "reason": "PAGE_NOT_FOUND"} rather than an HTTP error. Without
+	// this check the projection below would happily emit
+	// content_md: null, which reads as "the page exists but is empty".
+	if let Some(reason) = str_of(res, "reason") {
+		return Err(format!("wiki page {page:?} in r/{sub} is unavailable: {reason}"));
+	}
+
+	let d = res.get("data").unwrap_or(res);
+	let (key, content) = ["content_md", "content_html"]
+		.into_iter()
+		.find_map(|key| Some((key, str_of(d, key)?)))
+		.ok_or_else(|| format!("wiki page {page:?} in r/{sub} returned no content"))?;
+
+	let mut out = Map::new();
+	out.insert("subreddit".into(), json!(sub));
+	out.insert("page".into(), json!(page));
+	out.insert(key.into(), json!(content));
+	put(&mut out, "revision_date", num_of(d, "revision_date").map(Value::from));
+	Ok(Value::Object(out))
+}
+
+/// The paths of a wiki's pages. Anything but a list is an error: an empty
+/// list would read as "this wiki has no pages".
+fn project_wiki_pages(sub: &str, res: &Value) -> Result<Value, String> {
+	if let Some(reason) = str_of(res, "reason") {
+		return Err(format!("the wiki of r/{sub} is unavailable: {reason}"));
+	}
+	let pages = res.get("data").and_then(Value::as_array).ok_or_else(|| format!("r/{sub} returned no list of wiki pages"))?;
+	Ok(json!({ "subreddit": sub, "count": pages.len(), "pages": pages }))
 }
 
 #[cfg(test)]

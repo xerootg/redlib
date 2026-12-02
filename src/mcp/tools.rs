@@ -354,7 +354,7 @@ Several may be combined with '+' to read them as one feed, e.g. 'rust+golang+cpp
 		tool(
 			"get_subreddit_wiki",
 			"Read a subreddit wiki",
-			"Fetch a wiki page's markdown, or list available pages when `page` is omitted. Community FAQs and detailed rules usually live here.",
+			"Fetch a wiki page, or list the paths of all pages when `page` is omitted. The page comes as markdown in `content_md` or, more often, as HTML in `content_html`. Community FAQs and detailed rules usually live here.",
 			schema(
 				json!({
 					"subreddit": s("Subreddit name."),
@@ -476,7 +476,7 @@ Several may be combined with '+' to read them as one feed, e.g. 'rust+golang+cpp
 		tool(
 			"get_wiki_revisions",
 			"Get wiki edit history",
-			"List revisions to a subreddit's wiki, either across all pages or for one page. Use this to see when community rules or FAQs last changed.",
+			"List revisions to a subreddit's wiki, either across all pages or for one page. Use this to see when community rules or FAQs last changed. Reddit only serves this to logged-in sessions, so it fails on a server without one.",
 			schema(
 				json!({
 					"subreddit": s("Subreddit name."),

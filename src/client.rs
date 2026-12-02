@@ -17,7 +17,7 @@ use std::result::Result;
 use std::sync::atomic::Ordering;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize};
 use std::sync::{Arc, LazyLock, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use wreq::dns::{Addrs, Name, Resolve, Resolving};
 use wreq::redirect::Policy;
 use wreq::tls::trust::{CertStore, Certificate};
@@ -241,10 +241,23 @@ pub fn ca_store(pem: &[u8]) -> Result<CertStore, String> {
 	CertStore::from_pem_stack(pem).map_err(|e| e.to_string())
 }
 
+/// How long a connection (DNS, TCP and TLS) may take to come up.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long the upstream may stay silent, before the response headers and
+/// between the chunks of a body. A steady stream is not cut off.
+const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
 fn client_for(profile: Profile, platform: Platform) -> WreqClient {
+	client_with_read_timeout(profile, platform, READ_IDLE_TIMEOUT)
+}
+
+fn client_with_read_timeout(profile: Profile, platform: Platform, read_timeout: Duration) -> WreqClient {
 	let builder = WreqClient::builder()
 		.emulation(Emulation::builder().profile(profile).platform(platform).build())
 		.redirect(Policy::none())
+		.connect_timeout(CONNECT_TIMEOUT)
+		.read_timeout(read_timeout)
 		.dns_resolver(RedgifsIpv4Resolver);
 	match CA_STORE.get() {
 		Some(store) => builder.tls_cert_store(store.clone()),
@@ -594,6 +607,25 @@ pub async fn proxy(req: HyperRequest<Body>, format: &str) -> Result<HyperRespons
 	// This is needed or Reddit will redirect us to a /media landing page that just renders the image.
 	builder = builder.header(wreq_header::ACCEPT, "*/*");
 
+	send_proxied(builder).await
+}
+
+/// The upstream headers the media proxy passes on. Anything else, such as
+/// `Location` or `Content-Security-Policy`, stays behind.
+const PROXY_RESPONSE_HEADERS: &[&str] = &[
+	"content-type",
+	"content-length",
+	"content-range",
+	"content-encoding",
+	"accept-ranges",
+	"cache-control",
+	"expires",
+	"last-modified",
+];
+
+/// Sends the upstream request of the media proxy and turns the answer into
+/// the response for the browser.
+async fn send_proxied(builder: wreq::RequestBuilder) -> Result<HyperResponse<Body>, String> {
 	builder
 		.send()
 		.await
@@ -632,9 +664,28 @@ pub async fn proxy(req: HyperRequest<Body>, format: &str) -> Result<HyperRespons
 					.insert(wreq_header::CONTENT_TYPE, wreq_header::HeaderValue::from_static("application/octet-stream"));
 			}
 
+			// Browsers use the last type of a list or of repeated headers, so
+			// only a single type counts as media
+			let mut types = res.headers().get_all(wreq_header::CONTENT_TYPE).iter();
+			if types.next().is_some_and(|value| value.as_bytes().contains(&b',')) || types.next().is_some() {
+				res
+					.headers_mut()
+					.insert(wreq_header::CONTENT_TYPE, wreq_header::HeaderValue::from_static("application/octet-stream"));
+			}
+
+			// Nothing else of the upstream's is this origin's to say
+			let unwanted: Vec<_> = res.headers().keys().filter(|name| !PROXY_RESPONSE_HEADERS.contains(&name.as_str())).cloned().collect();
+			for name in unwanted {
+				res.headers_mut().remove(name);
+			}
+
 			res.into_hyper_response()
 		})
-		.map_err(|e| e.to_string())
+		.map_err(|e| {
+			// Not `e`: wreq puts the upstream URL in its errors.
+			dbg_msg!("proxy request failed: {}", e);
+			"Couldn't fetch the media".to_string()
+		})
 }
 
 /// Makes a GET request to Reddit at `path`. By default, this will honor HTTP
@@ -682,6 +733,18 @@ fn request(
 	host: &'static str,
 	token: Option<String>,
 ) -> Boxed<Result<WreqResponse, String>> {
+	follow_redirects(path, redirect, move |path| send_to_reddit(method, path, quarantine, base_path, host, token.clone())).boxed()
+}
+
+/// Sends one request to Reddit, with the current OAuth headers.
+fn send_to_reddit(
+	method: &'static Method,
+	path: String,
+	quarantine: bool,
+	base_path: &'static str,
+	host: &'static str,
+	token: Option<String>,
+) -> impl std::future::Future<Output = Result<WreqResponse, String>> {
 	// Build Reddit URL from path.
 	let url = format!("{base_path}{path}");
 
@@ -712,61 +775,60 @@ fn request(
 	}
 
 	async move {
-		match builder.send().await {
-			Ok(response) => {
-				// Reddit may respond with a 3xx. Decide whether or not to
-				// redirect based on caller params.
-				if response.status().is_redirection() {
-					if !redirect {
-						return Ok(response);
-					};
-					let location_header = response.headers().get(wreq::header::LOCATION);
-					if location_header.and_then(|h| h.to_str().ok()) == Some(ALTERNATIVE_REDDIT_URL_BASE) {
-						return Err("Reddit response was invalid".to_string());
-					}
-					return request(
-						method,
-						location_header
-							.map(|val| {
-								// We need to make adjustments to the URI
-								// we get back from Reddit. Namely, we
-								// must:
-								//
-								//     1. Remove the authority (e.g.
-								//     https://www.reddit.com) that may be
-								//     present, so that we recurse on the
-								//     path (and query parameters) as
-								//     required.
-								//
-								//     2. Percent-encode the path.
-								let new_path = percent_encode(val.as_bytes(), CONTROLS)
-									.to_string()
-									.trim_start_matches(REDDIT_URL_BASE)
-									.trim_start_matches(ALTERNATIVE_REDDIT_URL_BASE)
-									.to_string();
-								format!("{new_path}{}raw_json=1", if new_path.contains('?') { "&" } else { "?" })
-							})
-							.unwrap_or_default()
-							.to_string(),
-						true,
-						quarantine,
-						base_path,
-						host,
-						token,
-					)
-					.await;
-				};
+		builder.send().await.map_err(|e| {
+			dbg_msg!("{method} {REDDIT_URL_BASE}{path}: {}", e);
 
-				Ok(response)
-			}
-			Err(e) => {
-				dbg_msg!("{method} {REDDIT_URL_BASE}{path}: {}", e);
-
-				Err(e.to_string())
-			}
-		}
+			e.to_string()
+		})
 	}
-	.boxed()
+}
+
+/// Most redirects `follow_redirects` follows before it gives up. Reddit sends
+/// a handful at most (a short link, then the canonical path).
+const MAX_REDIRECTS: usize = 10;
+
+/// Sends the request for `path` with `send` and, if `redirect` is `true`,
+/// follows the redirects Reddit answers with, up to `MAX_REDIRECTS`.
+async fn follow_redirects<F, Fut>(mut path: String, redirect: bool, send: F) -> Result<WreqResponse, String>
+where
+	F: Fn(String) -> Fut,
+	Fut: std::future::Future<Output = Result<WreqResponse, String>>,
+{
+	for _ in 0..=MAX_REDIRECTS {
+		let response = send(path).await?;
+
+		// Reddit may respond with a 3xx. Decide whether or not to
+		// redirect based on caller params.
+		if !response.status().is_redirection() || !redirect {
+			return Ok(response);
+		}
+		let location_header = response.headers().get(wreq::header::LOCATION);
+		if location_header.and_then(|h| h.to_str().ok()) == Some(ALTERNATIVE_REDDIT_URL_BASE) {
+			return Err("Reddit response was invalid".to_string());
+		}
+		path = location_header
+			.map(|val| {
+				// We need to make adjustments to the URI
+				// we get back from Reddit. Namely, we
+				// must:
+				//
+				//     1. Remove the authority (e.g.
+				//     https://www.reddit.com) that may be
+				//     present, so that we recurse on the
+				//     path (and query parameters) as
+				//     required.
+				//
+				//     2. Percent-encode the path.
+				let new_path = percent_encode(val.as_bytes(), CONTROLS)
+					.to_string()
+					.trim_start_matches(REDDIT_URL_BASE)
+					.trim_start_matches(ALTERNATIVE_REDDIT_URL_BASE)
+					.to_string();
+				format!("{new_path}{}raw_json=1", if new_path.contains('?') { "&" } else { "?" })
+			})
+			.unwrap_or_default();
+	}
+	Err("Too many redirects".to_string())
 }
 
 pub(crate) trait IntoHyperResponse {
@@ -795,6 +857,313 @@ impl IntoHyperResponse for WreqResponse {
 		}
 
 		builder.body(Body::from_stream(self.bytes_stream())).unwrap()
+	}
+}
+
+#[cfg(test)]
+mod redirect_limit_tests {
+	use super::*;
+	use std::sync::atomic::AtomicUsize;
+	use std::time::Duration;
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+	/// A local HTTP server: `/loop` redirects to itself forever, `/a` redirects
+	/// to `/b` once, everything else is a 200. Returns its address and a hit counter.
+	async fn redirect_server() -> (SocketAddr, Arc<AtomicUsize>) {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		let hits = Arc::new(AtomicUsize::new(0));
+		let counter = hits.clone();
+		tokio::spawn(async move {
+			loop {
+				let Ok((mut stream, _)) = listener.accept().await else { return };
+				counter.fetch_add(1, Ordering::SeqCst);
+				tokio::spawn(async move {
+					let mut buf = vec![0u8; 4096];
+					let n = stream.read(&mut buf).await.unwrap_or(0);
+					let request = String::from_utf8_lossy(&buf[..n]).to_string();
+					let target = request.split_whitespace().nth(1).unwrap_or_default().to_string();
+					let reply = if target.starts_with("/loop") {
+						"HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+					} else if target.starts_with("/a") {
+						"HTTP/1.1 302 Found\r\nLocation: /b\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+					} else {
+						"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+					};
+					let _ = stream.write_all(reply.as_bytes()).await;
+				});
+			}
+		});
+		(addr, hits)
+	}
+
+	fn follow(addr: SocketAddr, path: &str) -> impl std::future::Future<Output = Result<WreqResponse, String>> {
+		let client = WreqClient::builder().redirect(Policy::none()).build().unwrap();
+		follow_redirects(path.to_string(), true, move |path| {
+			let request = client.get(format!("http://{addr}{path}")).send();
+			async move { request.await.map_err(|e| e.to_string()) }
+		})
+	}
+
+	#[test]
+	fn test_redirect_loop_is_cut_off() {
+		block_on_shared(async {
+			let (addr, hits) = redirect_server().await;
+			let result = tokio::time::timeout(Duration::from_secs(10), follow(addr, "/loop")).await;
+			assert!(result.is_ok(), "a redirect loop must end instead of running forever");
+			assert!(result.unwrap().is_err(), "a redirect loop must be an error");
+			assert!(hits.load(Ordering::SeqCst) <= 20, "too many hops: {}", hits.load(Ordering::SeqCst));
+		});
+	}
+
+	#[test]
+	fn test_single_redirect_is_followed() {
+		block_on_shared(async {
+			let (addr, _) = redirect_server().await;
+			let response = tokio::time::timeout(Duration::from_secs(10), follow(addr, "/a")).await.unwrap().unwrap();
+			assert_eq!(response.status().as_u16(), 200);
+		});
+	}
+}
+
+#[cfg(test)]
+mod outbound_timeout_tests {
+	use super::*;
+	use std::time::Duration;
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+	/// A local HTTP server that accepts connections and then goes quiet:
+	/// `/headers` never answers, anything else sends headers and half of
+	/// its body, then stalls.
+	async fn stalling_server() -> SocketAddr {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		tokio::spawn(async move {
+			loop {
+				let Ok((mut stream, _)) = listener.accept().await else { return };
+				tokio::spawn(async move {
+					let mut buf = vec![0u8; 4096];
+					let n = stream.read(&mut buf).await.unwrap_or(0);
+					if !String::from_utf8_lossy(&buf[..n]).starts_with("GET /headers") {
+						let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf").await;
+					}
+					// Hold the connection open without another byte.
+					tokio::time::sleep(Duration::from_secs(3600)).await;
+				});
+			}
+		});
+		addr
+	}
+
+	fn client() -> WreqClient {
+		client_with_read_timeout(Profile::Chrome131, Platform::Linux, Duration::from_secs(1))
+	}
+
+	#[test]
+	fn test_the_timeouts_are_short_enough_to_matter() {
+		assert!(CONNECT_TIMEOUT <= Duration::from_secs(10));
+		assert!(READ_IDLE_TIMEOUT <= Duration::from_secs(60));
+	}
+
+	#[test]
+	fn test_a_peer_that_never_answers_times_out() {
+		block_on_shared(async {
+			let addr = stalling_server().await;
+			let request = client().get(format!("http://{addr}/headers")).send();
+			let result = tokio::time::timeout(Duration::from_secs(10), request).await;
+			assert!(result.is_ok(), "the request waited for a peer that never answers");
+			assert!(result.unwrap().is_err());
+		});
+	}
+
+	#[test]
+	fn test_a_body_that_stalls_times_out() {
+		block_on_shared(async {
+			let addr = stalling_server().await;
+			let response = client().get(format!("http://{addr}/body")).send().await.unwrap();
+			let result = tokio::time::timeout(Duration::from_secs(10), response.bytes()).await;
+			assert!(result.is_ok(), "the body read waited for a peer that went quiet");
+			assert!(result.unwrap().is_err());
+		});
+	}
+}
+
+#[cfg(test)]
+mod proxy_response_tests {
+	use super::*;
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+	/// A local media host that answers every request with `head` and a short body.
+	async fn media_host(head: &'static str) -> SocketAddr {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		tokio::spawn(async move {
+			loop {
+				let Ok((mut stream, _)) = listener.accept().await else { return };
+				tokio::spawn(async move {
+					let mut buf = vec![0u8; 4096];
+					let _ = stream.read(&mut buf).await;
+					let _ = stream
+						.write_all(format!("HTTP/1.1 200 OK\r\n{head}Content-Length: 4\r\nConnection: close\r\n\r\nbody").as_bytes())
+						.await;
+				});
+			}
+		});
+		addr
+	}
+
+	async fn proxied(head: &'static str) -> HyperResponse<Body> {
+		let addr = media_host(head).await;
+		let client = WreqClient::builder().build().unwrap();
+		send_proxied(client.get(format!("http://{addr}/a.jpg"))).await.unwrap()
+	}
+
+	#[test]
+	fn test_media_passes_with_only_its_own_headers() {
+		block_on_shared(async {
+			let res = proxied(
+				"Content-Type: image/jpeg\r\nCache-Control: max-age=60\r\nLast-Modified: Wed, 21 Oct 2026 07:28:00 GMT\r\nAccept-Ranges: bytes\r\n\
+				Set-Cookie: session=attacker; Path=/\r\nLocation: https://example.com/\r\nContent-Security-Policy: default-src *\r\n\
+				Access-Control-Allow-Origin: *\r\nContent-Disposition: attachment\r\nAlt-Svc: h3=\":443\"\r\nX-Reddit-Cache: HIT\r\nServer: snooserv\r\n",
+			)
+			.await;
+			assert_eq!(res.status().as_u16(), 200);
+			for kept in ["Content-Type", "Content-Length", "Cache-Control", "Last-Modified", "Accept-Ranges"] {
+				assert!(res.headers().contains_key(kept), "{kept} was dropped");
+			}
+			for dropped in [
+				"Set-Cookie",
+				"Location",
+				"Content-Security-Policy",
+				"Access-Control-Allow-Origin",
+				"Content-Disposition",
+				"Alt-Svc",
+				"X-Reddit-Cache",
+				"Server",
+			] {
+				assert!(!res.headers().contains_key(dropped), "{dropped} was passed through");
+			}
+		});
+	}
+
+	/// Browsers take the last valid type of a comma separated list or of
+	/// repeated headers, so one that starts with a media type can still end
+	/// as a page or a script.
+	#[test]
+	fn test_a_list_or_repeat_of_content_types_is_a_download() {
+		block_on_shared(async {
+			for head in [
+				"Content-Type: image/png, text/html\r\n",
+				"Content-Type: image/png; x=1,text/javascript\r\n",
+				"Content-Type: image/png\r\nContent-Type: text/html\r\n",
+			] {
+				let res = proxied(head).await;
+				let types: Vec<_> = res.headers().get_all(header::CONTENT_TYPE).iter().collect();
+				assert_eq!(types, ["application/octet-stream"], "{head:?}");
+			}
+			let res = proxied("Content-Type: image/png\r\n").await;
+			assert_eq!(res.headers().get(header::CONTENT_TYPE).unwrap(), "image/png");
+		});
+	}
+
+	/// wreq names the URL it failed to fetch in its errors.
+	#[test]
+	fn test_a_failed_request_does_not_name_its_target() {
+		block_on_shared(async {
+			let client = WreqClient::builder().build().unwrap();
+			// Nothing listens on port 1
+			let result = send_proxied(client.get("http://127.0.0.1:1/secret-path.jpg")).await;
+			let error = result.err().expect("nothing answered");
+			assert!(!error.contains("127.0.0.1") && !error.contains("secret-path"), "the error repeats the target: {error}");
+		});
+	}
+}
+
+#[cfg(test)]
+mod proxy_stream_tests {
+	use super::*;
+	use http_body_util::BodyExt;
+	use std::time::Duration;
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+	const BODY_LEN: usize = 1_000_000;
+
+	/// A local image host. `/headers` never answers, `/stall` sends headers
+	/// and half a body and then goes quiet, anything else sends the whole
+	/// body at once.
+	async fn image_host() -> SocketAddr {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		tokio::spawn(async move {
+			loop {
+				let Ok((mut stream, _)) = listener.accept().await else { return };
+				tokio::spawn(async move {
+					let mut buf = vec![0u8; 4096];
+					let n = stream.read(&mut buf).await.unwrap_or(0);
+					let request = String::from_utf8_lossy(&buf[..n]).to_string();
+					if request.starts_with("GET /headers") {
+						// Never answer.
+					} else if request.starts_with("GET /stall") {
+						let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 10\r\n\r\nhalf").await;
+					} else {
+						let head = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {BODY_LEN}\r\n\r\n");
+						let _ = stream.write_all(head.as_bytes()).await;
+						let _ = stream.write_all(&vec![7u8; BODY_LEN]).await;
+					}
+					tokio::time::sleep(Duration::from_secs(3600)).await;
+				});
+			}
+		});
+		addr
+	}
+
+	fn client() -> WreqClient {
+		client_with_read_timeout(Profile::Chrome131, Platform::Linux, Duration::from_secs(1))
+	}
+
+	/// A browser that stops reading for longer than the idle timeout (a paused
+	/// video, a background tab) while the upstream has data ready must still
+	/// get the whole file.
+	#[test]
+	fn test_a_paused_consumer_still_gets_the_whole_body() {
+		block_on_shared(async {
+			let addr = image_host().await;
+			let res = send_proxied(client().get(format!("http://{addr}/video"))).await.unwrap();
+			assert_eq!(res.status().as_u16(), 200);
+			let mut body = res.into_body();
+			let mut received = 0;
+			let first = body.frame().await.expect("a first frame").unwrap();
+			received += first.into_data().map_or(0, |data| data.len());
+			tokio::time::sleep(Duration::from_millis(2500)).await;
+			while let Some(frame) = body.frame().await {
+				received += frame.expect("the body was cut off after the pause").into_data().map_or(0, |data| data.len());
+			}
+			assert_eq!(received, BODY_LEN);
+		});
+	}
+
+	#[test]
+	fn test_an_upstream_that_never_answers_is_an_error() {
+		block_on_shared(async {
+			let addr = image_host().await;
+			let request = send_proxied(client().get(format!("http://{addr}/headers")));
+			let res = tokio::time::timeout(Duration::from_secs(10), request)
+				.await
+				.expect("the proxy waited for a peer that never answers");
+			assert!(res.is_err());
+		});
+	}
+
+	#[test]
+	fn test_an_upstream_that_goes_quiet_mid_body_is_cut_off() {
+		block_on_shared(async {
+			let addr = image_host().await;
+			let res = send_proxied(client().get(format!("http://{addr}/stall"))).await.unwrap();
+			assert_eq!(res.status().as_u16(), 200);
+			let read = tokio::time::timeout(Duration::from_secs(10), res.into_body().collect_bytes());
+			let result = read.await.expect("the body read waited for a peer that went quiet");
+			assert!(result.is_err());
+		});
 	}
 }
 

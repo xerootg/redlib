@@ -14,7 +14,7 @@ use hyper::{Request, Response};
 use regex::Regex;
 use rss::ChannelBuilder;
 use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 // STRUCTS
 #[derive(Template)]
@@ -252,6 +252,18 @@ pub(crate) fn parse_comments(
 	filters: &HashSet<String>,
 	req: &Request<Body>,
 ) -> Vec<Comment> {
+	// Every comment carries the preferences: read them from the request once and share them
+	parse_comments_with(json, post_link, post_author, highlighted_comment, filters, &Arc::new(Preferences::new(req)))
+}
+
+fn parse_comments_with(
+	json: &serde_json::Value,
+	post_link: &str,
+	post_author: &str,
+	highlighted_comment: &str,
+	filters: &HashSet<String>,
+	prefs: &Arc<Preferences>,
+) -> Vec<Comment> {
 	// Parse the comment JSON into a Vector of Comments
 	let comments = json["data"]["children"].as_array().map_or(Vec::new(), std::borrow::ToOwned::to_owned);
 
@@ -261,11 +273,11 @@ pub(crate) fn parse_comments(
 		.map(|comment| {
 			let data = &comment["data"];
 			let replies: Vec<Comment> = if data["replies"].is_object() {
-				parse_comments(&data["replies"], post_link, post_author, highlighted_comment, filters, req)
+				parse_comments_with(&data["replies"], post_link, post_author, highlighted_comment, filters, prefs)
 			} else {
 				Vec::new()
 			};
-			build_comment(&comment, data, replies, post_link, post_author, highlighted_comment, filters, req)
+			build_comment(&comment, data, replies, post_link, post_author, highlighted_comment, filters, prefs)
 		})
 		.collect()
 }
@@ -279,6 +291,18 @@ fn query_comments(
 	query: &str,
 	req: &Request<Body>,
 ) -> Vec<Comment> {
+	query_comments_with(json, post_link, post_author, highlighted_comment, filters, query, &Arc::new(Preferences::new(req)))
+}
+
+fn query_comments_with(
+	json: &serde_json::Value,
+	post_link: &str,
+	post_author: &str,
+	highlighted_comment: &str,
+	filters: &HashSet<String>,
+	query: &str,
+	prefs: &Arc<Preferences>,
+) -> Vec<Comment> {
 	let comments = json["data"]["children"].as_array().map_or(Vec::new(), std::borrow::ToOwned::to_owned);
 	let mut results = Vec::new();
 
@@ -287,10 +311,18 @@ fn query_comments(
 
 		// If this comment contains replies, handle those too
 		if data["replies"].is_object() {
-			results.append(&mut query_comments(&data["replies"], post_link, post_author, highlighted_comment, filters, query, req));
+			results.append(&mut query_comments_with(
+				&data["replies"],
+				post_link,
+				post_author,
+				highlighted_comment,
+				filters,
+				query,
+				prefs,
+			));
 		}
 
-		let c = build_comment(&comment, data, Vec::new(), post_link, post_author, highlighted_comment, filters, req);
+		let c = build_comment(&comment, data, Vec::new(), post_link, post_author, highlighted_comment, filters, prefs);
 		if c.body.to_lowercase().contains(&query.to_lowercase()) {
 			results.push(c);
 		}
@@ -317,7 +349,7 @@ fn build_comment(
 	post_author: &str,
 	highlighted_comment: &str,
 	filters: &HashSet<String>,
-	req: &Request<Body>,
+	prefs: &Arc<Preferences>,
 ) -> Comment {
 	let id = val(comment, "id");
 
@@ -411,7 +443,57 @@ fn build_comment(
 		more_count,
 		more_href,
 		more_load,
-		prefs: Preferences::new(req),
+		prefs: Arc::clone(prefs),
+	}
+}
+
+/// Audit finding 1, the part its first fix left: every comment read all the preferences
+/// from the request again, and kept a copy of them (subscriptions and filters included).
+#[cfg(test)]
+mod comment_prefs_tests {
+	use super::{parse_comments, Comment, Preferences};
+	use crate::body::Body;
+	use crate::server::COOKIE_HEADER_PARSES;
+	use hyper::Request;
+	use std::collections::HashSet;
+
+	fn prefs_of(comment: &Comment) -> &Preferences {
+		&comment.prefs
+	}
+
+	/// `count` top-level comments, the first with a reply, and the header parses building them took
+	fn comments_and_parses(count: usize) -> (Vec<Comment>, usize) {
+		let comment = |id: String| serde_json::json!({"kind": "t1", "data": {"id": id, "author": "a", "body": "hi", "body_html": "<p>hi</p>", "parent_id": "t3_x"}});
+		let mut children: Vec<serde_json::Value> = (0..count).map(|n| comment(format!("c{n}"))).collect();
+		children[0]["data"]["replies"] = serde_json::json!({"data": {"children": [comment("reply".to_string())]}});
+		let json = serde_json::json!({"data": {"children": children}});
+		let req = Request::builder()
+			.uri("/")
+			.header("Cookie", "hide_score=on; subscriptions=rust+linux")
+			.body(Body::empty())
+			.unwrap();
+
+		let before = COOKIE_HEADER_PARSES.get();
+		let comments = parse_comments(&json, "/r/x/comments/1/t/", "a", "", &HashSet::new(), &req);
+		(comments, COOKIE_HEADER_PARSES.get() - before)
+	}
+
+	#[test]
+	fn preferences_are_read_once_for_all_comments() {
+		let (few, parses_for_few) = comments_and_parses(2);
+		let (many, parses_for_many) = comments_and_parses(300);
+		assert_eq!((few.len(), many.len()), (2, 300));
+		assert_eq!(parses_for_few, parses_for_many);
+	}
+
+	#[test]
+	fn comments_share_one_copy_of_the_preferences() {
+		let (comments, _) = comments_and_parses(3);
+		assert_eq!(prefs_of(&comments[0]).hide_score, "on");
+		assert_eq!(prefs_of(&comments[0]).subscriptions, ["rust", "linux"]);
+		for other in [&comments[1], &comments[2], &comments[0].replies[0]] {
+			assert!(std::ptr::eq(prefs_of(&comments[0]), prefs_of(other)));
+		}
 	}
 }
 

@@ -225,6 +225,9 @@ impl RequestExt for Request<Body> {
 	}
 
 	fn cookies(&self) -> Vec<Cookie<'_>> {
+		#[cfg(test)]
+		COOKIE_HEADER_PARSES.set(COOKIE_HEADER_PARSES.get() + 1);
+
 		self.headers().get("Cookie").map_or(Vec::new(), |header| {
 			header
 				.to_str()
@@ -236,7 +239,88 @@ impl RequestExt for Request<Body> {
 	}
 
 	fn cookie(&self, name: &str) -> Option<Cookie<'_>> {
-		self.cookies().into_iter().find(|c| c.name() == name)
+		let Some(jar) = self.extensions().get::<CookieJar>() else {
+			return self.cookies().into_iter().find(|c| c.name() == name);
+		};
+		let cookies = jar.0.get_or_init(|| {
+			let mut by_name = std::collections::HashMap::new();
+			for cookie in self.cookies() {
+				// The first cookie of a name wins, as it does without a jar
+				by_name.entry(cookie.name().to_owned()).or_insert_with(|| cookie.value().to_owned());
+			}
+			by_name
+		});
+		cookies.get(name).map(|value| Cookie::new(name.to_owned(), value.as_str()))
+	}
+}
+
+/// A request's cookies by name, parsed from its `Cookie` header the first time one is
+/// looked up. The server gives every request it routes an empty jar, so a page parses the
+/// header once however many settings it reads: the header is the client's and can be
+/// hundreds of kilobytes. A request without a jar parses it on every lookup.
+#[derive(Clone, Default)]
+pub struct CookieJar(std::sync::OnceLock<std::collections::HashMap<String, String>>);
+
+#[cfg(test)]
+thread_local! {
+	/// How often this thread parsed a request's `Cookie` header. The header is the client's
+	/// and can be hundreds of kilobytes, so tests bound the work by counting, not by timing.
+	pub(crate) static COOKIE_HEADER_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Audit finding 1: every cookie lookup parsed the whole `Cookie` header again, and a page
+/// looks up one cookie per setting and one per numbered `subscriptionsN` cookie. 18,000 of
+/// those in one header stalled the worker for minutes.
+#[cfg(test)]
+mod cookie_parse_tests {
+	use super::*;
+	use crate::utils::{get_filters, setting, Preferences};
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+	/// The body of `GET path` with a `Cookie` header, from `app` listening on a local port
+	async fn served(app: Server, path: &str, cookies: &str) -> String {
+		let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+		let server = tokio::spawn(app.listen(&format!("127.0.0.1:{port}")));
+		let mut stream = loop {
+			assert!(!server.is_finished(), "the server stopped");
+			match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+				Ok(stream) => break stream,
+				Err(_) => tokio::task::yield_now().await,
+			}
+		};
+		let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nCookie: {cookies}\r\n\r\n");
+		stream.write_all(request.as_bytes()).await.unwrap();
+		let mut response = String::new();
+		stream.read_to_string(&mut response).await.unwrap();
+		server.abort();
+		response.split_once("\r\n\r\n").expect("a response with a body").1.to_string()
+	}
+
+	/// The runtime is single-threaded, so the handler counts on the thread the test reads from.
+	#[tokio::test]
+	async fn a_served_page_parses_the_cookie_header_once() {
+		let mut app = Server::new();
+		app.at("/parses").get(|req| {
+			async move {
+				let before = COOKIE_HEADER_PARSES.get();
+				let prefs = Preferences::new(&req);
+				let read = (
+					setting(&req, "subscriptions"),
+					get_filters(&req),
+					req.cookie("theme").is_some(),
+					Preferences::new(&req).theme,
+				);
+				let parses = COOKIE_HEADER_PARSES.get() - before;
+				Ok(Response::new(Body::from(format!("theme={} {} parses={parses}", prefs.theme, read.3))))
+			}
+			.boxed()
+		});
+
+		let mut cookies = String::from("theme=dark; subscriptions=a+; filters=b+");
+		for n in 1..300 {
+			cookies.push_str(&format!("; subscriptions{n}=a{n}+; filters{n}=b{n}+"));
+		}
+		assert_eq!(served(app, "/parses", &cookies).await, "theme=dark dark parses=1");
 	}
 }
 
@@ -364,6 +448,7 @@ impl Server {
 				Ok(found) => {
 					let mut parammed = req;
 					parammed.set_params(found.params().clone());
+					parammed.extensions_mut().insert(CookieJar::default());
 
 					// Run the route's function
 					let func = (found.handler().to_owned().to_owned())(parammed);

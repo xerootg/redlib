@@ -364,6 +364,48 @@ pub fn join_until_size_limit<T: std::fmt::Display>(vec: &[T]) -> Vec<std::string
 	result
 }
 
+/// Removes the cookies `{name}{number}`, `{name}{number + 1}`, ... for as long as the request has them,
+/// up to `{name}{MAX_NUMBERED_COOKIES}`, the last one `setting()` reads
+fn remove_numbered_cookies(req: &Request<Body>, response: &mut Response<Body>, name: &str, mut number: usize) {
+	while number <= crate::utils::MAX_NUMBERED_COOKIES && req.cookie(&format!("{name}{number}")).is_some() {
+		response.remove_cookie(format!("{name}{number}"));
+		number += 1;
+	}
+}
+
+#[cfg(test)]
+mod numbered_cookie_removal_tests {
+	use super::remove_numbered_cookies;
+	use crate::body::Body;
+	use hyper::{Request, Response};
+
+	// The security audit's payload: "name=a; name1=a; ...; name{count-1}=a"
+	fn request_with_numbered_cookies(name: &str, count: usize) -> Request<Body> {
+		let mut cookies = format!("{name}=a");
+		for n in 1..count {
+			cookies.push_str(&format!("; {name}{n}=a"));
+		}
+		Request::builder().uri("/").header("Cookie", cookies).body(Body::empty()).unwrap()
+	}
+
+	fn removed(req: &Request<Body>, start: usize) -> usize {
+		let mut response = Response::new(Body::empty());
+		remove_numbered_cookies(req, &mut response, "subscriptions", start);
+		response.headers().get_all("Set-Cookie").iter().count()
+	}
+
+	/// Audit finding 1: one lookup and one `Set-Cookie` per numbered cookie the client sent
+	#[test]
+	fn removing_numbered_cookies_is_capped() {
+		let req = request_with_numbered_cookies("subscriptions", 1000);
+		assert_eq!(removed(&req, 1), 64);
+		assert_eq!(removed(&req, 60), 5);
+		assert_eq!(removed(&req, 65), 0);
+		// and stops at the first missing number
+		assert_eq!(removed(&request_with_numbered_cookies("subscriptions", 10), 1), 9);
+	}
+}
+
 // Sub, filter, unfilter, or unsub by setting subscription cookie using response "Set-Cookie" header
 pub async fn subscriptions_filters(req: Request<Body>) -> Result<Response<Body>, String> {
 	let sub = req.param("sub").unwrap_or_default();
@@ -471,17 +513,8 @@ pub async fn subscriptions_filters(req: Request<Body>) -> Result<Response<Body>,
 		// Remove subscriptions cookie
 		response.remove_cookie("subscriptions".to_string());
 
-		// Start with first numbered subscriptions cookie
-		let mut subscriptions_number = 1;
-
-		// While whatever subscriptionsNUMBER cookie we're looking at has a value
-		while req.cookie(&format!("subscriptions{subscriptions_number}")).is_some() {
-			// Remove that subscriptions cookie
-			response.remove_cookie(format!("subscriptions{subscriptions_number}"));
-
-			// Increment subscriptions cookie number
-			subscriptions_number += 1;
-		}
+		// Remove every numbered subscriptions cookie, starting with the first
+		remove_numbered_cookies(&req, &mut response, "subscriptions", 1);
 	} else {
 		// Start at 0 to keep track of what number we need to start deleting old subscription cookies from
 		let mut subscriptions_number_to_delete_from = 0;
@@ -505,14 +538,8 @@ pub async fn subscriptions_filters(req: Request<Body>) -> Result<Response<Body>,
 			subscriptions_number_to_delete_from += 1;
 		}
 
-		// While whatever subscriptionsNUMBER cookie we're looking at has a value
-		while req.cookie(&format!("subscriptions{subscriptions_number_to_delete_from}")).is_some() {
-			// Remove that subscriptions cookie
-			response.remove_cookie(format!("subscriptions{subscriptions_number_to_delete_from}"));
-
-			// Increment subscriptions cookie number
-			subscriptions_number_to_delete_from += 1;
-		}
+		// Remove the old numbered subscriptions cookies that were not overwritten
+		remove_numbered_cookies(&req, &mut response, "subscriptions", subscriptions_number_to_delete_from);
 	}
 
 	// If filters is empty remove all filters cookies, otherwise update them and remove old ones
@@ -520,17 +547,8 @@ pub async fn subscriptions_filters(req: Request<Body>) -> Result<Response<Body>,
 		// Remove filters cookie
 		response.remove_cookie("filters".to_string());
 
-		// Start with first numbered filters cookie
-		let mut filters_number = 1;
-
-		// While whatever filtersNUMBER cookie we're looking at has a value
-		while req.cookie(&format!("filters{filters_number}")).is_some() {
-			// Remove that filters cookie
-			response.remove_cookie(format!("filters{filters_number}"));
-
-			// Increment filters cookie number
-			filters_number += 1;
-		}
+		// Remove every numbered filters cookie, starting with the first
+		remove_numbered_cookies(&req, &mut response, "filters", 1);
 	} else {
 		// Start at 0 to keep track of what number we need to start deleting old filters cookies from
 		let mut filters_number_to_delete_from = 0;
@@ -553,14 +571,8 @@ pub async fn subscriptions_filters(req: Request<Body>) -> Result<Response<Body>,
 			filters_number_to_delete_from += 1;
 		}
 
-		// While whatever filtersNUMBER cookie we're looking at has a value
-		while req.cookie(&format!("filters{filters_number_to_delete_from}")).is_some() {
-			// Remove that filters cookie
-			response.remove_cookie(format!("filters{filters_number_to_delete_from}"));
-
-			// Increment filters cookie number
-			filters_number_to_delete_from += 1;
-		}
+		// Remove the old numbered filters cookies that were not overwritten
+		remove_numbered_cookies(&req, &mut response, "filters", filters_number_to_delete_from);
 	}
 
 	Ok(response)

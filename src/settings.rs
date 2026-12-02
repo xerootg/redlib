@@ -459,7 +459,8 @@ fn set_cookies_method(req: Request<Body>, remove_cookies: bool) -> Response<Body
 		}
 
 		// While subscriptionsNUMBER= is in the string of cookies add a response removing that cookie
-		while cookies_string.contains(&format!("subscriptions{subscriptions_number_to_delete_from}=")) {
+		while subscriptions_number_to_delete_from <= crate::utils::MAX_NUMBERED_COOKIES && cookies_string.contains(&format!("subscriptions{subscriptions_number_to_delete_from}="))
+		{
 			// Remove that subscriptions cookie
 			response.remove_cookie(format!("subscriptions{subscriptions_number_to_delete_from}"));
 
@@ -474,7 +475,8 @@ fn set_cookies_method(req: Request<Body>, remove_cookies: bool) -> Response<Body
 		let mut subscriptions_number_to_delete_from = 1;
 
 		// While subscriptionsNUMBER= is in the string of cookies add a response removing that cookie
-		while cookies_string.contains(&format!("subscriptions{subscriptions_number_to_delete_from}=")) {
+		while subscriptions_number_to_delete_from <= crate::utils::MAX_NUMBERED_COOKIES && cookies_string.contains(&format!("subscriptions{subscriptions_number_to_delete_from}="))
+		{
 			// Remove that subscriptions cookie
 			response.remove_cookie(format!("subscriptions{subscriptions_number_to_delete_from}"));
 
@@ -510,7 +512,7 @@ fn set_cookies_method(req: Request<Body>, remove_cookies: bool) -> Response<Body
 		}
 
 		// While filtersNUMBER= is in the string of cookies add a response removing that cookie
-		while cookies_string.contains(&format!("filters{filters_number_to_delete_from}=")) {
+		while filters_number_to_delete_from <= crate::utils::MAX_NUMBERED_COOKIES && cookies_string.contains(&format!("filters{filters_number_to_delete_from}=")) {
 			// Remove that filters cookie
 			response.remove_cookie(format!("filters{filters_number_to_delete_from}"));
 
@@ -525,7 +527,7 @@ fn set_cookies_method(req: Request<Body>, remove_cookies: bool) -> Response<Body
 		let mut filters_number_to_delete_from = 1;
 
 		// While filtersNUMBER= is in the string of cookies add a response removing that cookie
-		while cookies_string.contains(&format!("filters{filters_number_to_delete_from}=")) {
+		while filters_number_to_delete_from <= crate::utils::MAX_NUMBERED_COOKIES && cookies_string.contains(&format!("filters{filters_number_to_delete_from}=")) {
 			// Remove that sfilters cookie
 			response.remove_cookie(format!("filters{filters_number_to_delete_from}"));
 
@@ -560,6 +562,49 @@ fn confirm_from_another_site(req: &Request<Body>) -> Option<Response<Body>> {
 		prefs: Preferences::new(req),
 		url: req.uri().to_string(),
 	}))
+}
+
+/// Audit finding 1: the loops that remove left-over numbered cookies ran once per cookie the client sent
+#[cfg(test)]
+mod numbered_cookie_removal_tests {
+	use super::set_cookies_method;
+	use crate::body::Body;
+	use hyper::Request;
+
+	// The security audit's payload: "name=a; name1=a; ...; name{count-1}=a"
+	fn numbered_cookies(name: &str, count: usize) -> String {
+		let mut cookies = format!("{name}=a");
+		for n in 1..count {
+			cookies.push_str(&format!("; {name}{n}=a"));
+		}
+		cookies
+	}
+
+	fn removed(response: &hyper::Response<Body>) -> usize {
+		response
+			.headers()
+			.get_all("Set-Cookie")
+			.iter()
+			.filter(|value| value.to_str().is_ok_and(|v| v.starts_with("subscriptions") || v.starts_with("filters")))
+			.count()
+	}
+
+	#[test]
+	fn restore_and_update_remove_a_capped_number_of_cookies() {
+		// Without a cap the response carried one Set-Cookie per forged cookie, several times the request size
+		let cookies = format!("{}; {}", numbered_cookies("subscriptions", 3000), numbered_cookies("filters", 3000));
+		let req = Request::builder().uri("/settings/restore").header("Cookie", &cookies).body(Body::empty()).unwrap();
+		// subscriptions and filters: the unnumbered cookie plus numbered 1..=64 each
+		assert_eq!(removed(&set_cookies_method(req, true)), 2 * 65);
+
+		// A link that carries lists writes the unnumbered cookies and removes numbered 1..=64
+		let req = Request::builder()
+			.uri("/settings/update?subscriptions=rust&filters=news")
+			.header("Cookie", &cookies)
+			.body(Body::empty())
+			.unwrap();
+		assert_eq!(removed(&set_cookies_method(req, false)), 2 * 65);
+	}
 }
 
 pub async fn encoded_restore(req: Request<Body>) -> Result<Response<Body>, String> {

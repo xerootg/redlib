@@ -1,8 +1,8 @@
 #![allow(clippy::cmp_owned)]
 use crate::body::Body;
 use crate::utils::{
-	build_rss_items, enable_rss, error, filter_posts, format_url, get_filters, nsfw_landing, param, rss_page_link, rss_response, setting, should_be_nsfw_gated, template, Post,
-	Preferences, User, RSS_USER_LISTINGS,
+	build_rss_items, enable_rss, error, filter_posts, format_url, get_filters, is_account_only_user_listing, nsfw_landing, param, rss_page_link, rss_response, setting,
+	should_be_nsfw_gated, template, Post, Preferences, User, ACCOUNT_ONLY_MSG, RSS_USER_LISTINGS,
 };
 use crate::{backends::json, server::RequestExt};
 use askama::Template;
@@ -36,6 +36,10 @@ struct UserTemplate {
 // FUNCTIONS
 pub async fn profile(req: Request<Body>) -> Result<Response<Body>, String> {
 	let listing = req.param("listing").unwrap_or_else(|| "overview".to_string());
+	// Saved, upvoted, etc. only exist for the logged-in owner, which anonymous Redlib never is
+	if is_account_only_user_listing(&listing) {
+		return error(req, ACCOUNT_ONLY_MSG).await;
+	}
 	// The listing becomes part of the path requested from Reddit, which serves a
 	// session its own account's private listings (saved, upvoted, hidden) too.
 	if !RSS_USER_LISTINGS.contains(&listing.as_str()) {
@@ -171,12 +175,32 @@ pub async fn rss(req: Request<Body>) -> Result<Response<Body>, String> {
 }
 
 #[cfg(test)]
+mod account_only_tests {
+	use super::*;
+
+	#[tokio::test]
+	async fn test_private_listings_say_they_need_an_account() {
+		for listing in ["saved", "upvoted", "downvoted", "hidden"] {
+			let mut req = Request::new(Body::empty());
+			let mut params = route_recognizer::Params::new();
+			params.insert("name".to_string(), "spez".to_string());
+			params.insert("listing".to_string(), listing.to_string());
+			req.set_params(params);
+			// answered before any request to Reddit
+			let response = profile(req).await.unwrap();
+			let body = response.into_body().collect_bytes().await.unwrap();
+			assert!(String::from_utf8_lossy(&body).contains("needs a Reddit account"), "{listing}");
+		}
+	}
+}
+
+#[cfg(test)]
 mod tests {
 	use super::*;
 
 	#[tokio::test]
 	async fn test_only_public_listings_are_requested() {
-		for listing in ["saved", "upvoted", "hidden", "about%2fmodqueue"] {
+		for listing in ["about%2fmodqueue", "friends"] {
 			let mut req = Request::new(Body::empty());
 			let mut params = route_recognizer::Params::new();
 			params.insert("name".to_string(), "spez".to_string());

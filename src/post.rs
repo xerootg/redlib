@@ -14,7 +14,7 @@ use hyper::{Request, Response};
 use regex::Regex;
 use rss::ChannelBuilder;
 use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 // STRUCTS
 #[derive(Template)]
@@ -241,6 +241,18 @@ pub(crate) fn parse_comments(
 	filters: &HashSet<String>,
 	req: &Request<Body>,
 ) -> Vec<Comment> {
+	// Every comment carries the preferences: read them from the request once and share them
+	parse_comments_with(json, post_link, post_author, highlighted_comment, filters, &Arc::new(Preferences::new(req)))
+}
+
+fn parse_comments_with(
+	json: &serde_json::Value,
+	post_link: &str,
+	post_author: &str,
+	highlighted_comment: &str,
+	filters: &HashSet<String>,
+	prefs: &Arc<Preferences>,
+) -> Vec<Comment> {
 	// Parse the comment JSON into a Vector of Comments
 	let comments = json["data"]["children"].as_array().map_or(Vec::new(), std::borrow::ToOwned::to_owned);
 
@@ -250,11 +262,11 @@ pub(crate) fn parse_comments(
 		.map(|comment| {
 			let data = &comment["data"];
 			let replies: Vec<Comment> = if data["replies"].is_object() {
-				parse_comments(&data["replies"], post_link, post_author, highlighted_comment, filters, req)
+				parse_comments_with(&data["replies"], post_link, post_author, highlighted_comment, filters, prefs)
 			} else {
 				Vec::new()
 			};
-			build_comment(&comment, data, replies, post_link, post_author, highlighted_comment, filters, req)
+			build_comment(&comment, data, replies, post_link, post_author, highlighted_comment, filters, prefs)
 		})
 		.collect()
 }
@@ -268,6 +280,18 @@ fn query_comments(
 	query: &str,
 	req: &Request<Body>,
 ) -> Vec<Comment> {
+	query_comments_with(json, post_link, post_author, highlighted_comment, filters, query, &Arc::new(Preferences::new(req)))
+}
+
+fn query_comments_with(
+	json: &serde_json::Value,
+	post_link: &str,
+	post_author: &str,
+	highlighted_comment: &str,
+	filters: &HashSet<String>,
+	query: &str,
+	prefs: &Arc<Preferences>,
+) -> Vec<Comment> {
 	let comments = json["data"]["children"].as_array().map_or(Vec::new(), std::borrow::ToOwned::to_owned);
 	let mut results = Vec::new();
 
@@ -276,10 +300,18 @@ fn query_comments(
 
 		// If this comment contains replies, handle those too
 		if data["replies"].is_object() {
-			results.append(&mut query_comments(&data["replies"], post_link, post_author, highlighted_comment, filters, query, req));
+			results.append(&mut query_comments_with(
+				&data["replies"],
+				post_link,
+				post_author,
+				highlighted_comment,
+				filters,
+				query,
+				prefs,
+			));
 		}
 
-		let c = build_comment(&comment, data, Vec::new(), post_link, post_author, highlighted_comment, filters, req);
+		let c = build_comment(&comment, data, Vec::new(), post_link, post_author, highlighted_comment, filters, prefs);
 		if c.body.to_lowercase().contains(&query.to_lowercase()) {
 			results.push(c);
 		}
@@ -306,7 +338,7 @@ fn build_comment(
 	post_author: &str,
 	highlighted_comment: &str,
 	filters: &HashSet<String>,
-	req: &Request<Body>,
+	prefs: &Arc<Preferences>,
 ) -> Comment {
 	let id = val(comment, "id");
 
@@ -400,7 +432,7 @@ fn build_comment(
 		more_count,
 		more_href,
 		more_load,
-		prefs: Preferences::new(req),
+		prefs: Arc::clone(prefs),
 	}
 }
 

@@ -514,7 +514,8 @@ pub struct Comment {
 	pub more_href: String,
 	/// The page with just the comments a `more` cursor loads, which JavaScript inserts in place; empty without a cursor.
 	pub more_load: String,
-	pub prefs: Preferences,
+	/// Shared by all the comments of a page
+	pub prefs: std::sync::Arc<Preferences>,
 }
 
 #[derive(Default, Clone, Serialize)]

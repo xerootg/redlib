@@ -404,6 +404,56 @@ fn build_comment(
 	}
 }
 
+/// Audit finding 1, the part its first fix left: every comment read all the preferences
+/// from the request again, and kept a copy of them (subscriptions and filters included).
+#[cfg(test)]
+mod comment_prefs_tests {
+	use super::{parse_comments, Comment, Preferences};
+	use crate::body::Body;
+	use crate::server::COOKIE_HEADER_PARSES;
+	use hyper::Request;
+	use std::collections::HashSet;
+
+	fn prefs_of(comment: &Comment) -> &Preferences {
+		&comment.prefs
+	}
+
+	/// `count` top-level comments, the first with a reply, and the header parses building them took
+	fn comments_and_parses(count: usize) -> (Vec<Comment>, usize) {
+		let comment = |id: String| serde_json::json!({"kind": "t1", "data": {"id": id, "author": "a", "body": "hi", "body_html": "<p>hi</p>", "parent_id": "t3_x"}});
+		let mut children: Vec<serde_json::Value> = (0..count).map(|n| comment(format!("c{n}"))).collect();
+		children[0]["data"]["replies"] = serde_json::json!({"data": {"children": [comment("reply".to_string())]}});
+		let json = serde_json::json!({"data": {"children": children}});
+		let req = Request::builder()
+			.uri("/")
+			.header("Cookie", "hide_score=on; subscriptions=rust+linux")
+			.body(Body::empty())
+			.unwrap();
+
+		let before = COOKIE_HEADER_PARSES.get();
+		let comments = parse_comments(&json, "/r/x/comments/1/t/", "a", "", &HashSet::new(), &req);
+		(comments, COOKIE_HEADER_PARSES.get() - before)
+	}
+
+	#[test]
+	fn preferences_are_read_once_for_all_comments() {
+		let (few, parses_for_few) = comments_and_parses(2);
+		let (many, parses_for_many) = comments_and_parses(300);
+		assert_eq!((few.len(), many.len()), (2, 300));
+		assert_eq!(parses_for_few, parses_for_many);
+	}
+
+	#[test]
+	fn comments_share_one_copy_of_the_preferences() {
+		let (comments, _) = comments_and_parses(3);
+		assert_eq!(prefs_of(&comments[0]).hide_score, "on");
+		assert_eq!(prefs_of(&comments[0]).subscriptions, ["rust", "linux"]);
+		for other in [&comments[1], &comments[2], &comments[0].replies[0]] {
+			assert!(std::ptr::eq(prefs_of(&comments[0]), prefs_of(other)));
+		}
+	}
+}
+
 /// Where a "more" link leads without JavaScript: the parent comment's thread,
 /// which shows it with its replies, unless that is the page already open.
 fn more_href(post_link: &str, parent_kind: &str, parent_id: &str, highlighted_comment: &str, more_load: &str) -> String {

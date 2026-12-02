@@ -433,8 +433,7 @@ pub fn is_cross_site(headers: &HeaderMap) -> bool {
 /// form: browser clients on other origins call it by design, and it checks
 /// `Origin` against `REDLIB_MCP_ALLOWED_ORIGINS` itself.
 fn is_cross_site_form(method: &Method, path: &str, headers: &HeaderMap) -> bool {
-	let _ = path;
-	method == Method::POST && is_cross_site(headers)
+	method == Method::POST && path != "/mcp" && is_cross_site(headers)
 }
 
 async fn shutdown_signal() {

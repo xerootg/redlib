@@ -1141,6 +1141,49 @@ pub async fn get_wiki(sub: &str, page: Option<&str>) -> Result<Value, String> {
 	}
 }
 
+#[cfg(test)]
+mod wiki_tests {
+	use super::*;
+
+	#[test]
+	fn graphql_wiki_pages_come_back_as_html() {
+		let res = json!({"kind": "wikipage", "data": {"content_html": "<div class=\"md wiki\"><p>hi</p></div>"}});
+		let out = project_wiki_page("buildapc", "index", &res).unwrap();
+		assert_eq!(out["content_html"], "<div class=\"md wiki\"><p>hi</p></div>");
+		assert!(out.get("content_md").is_none(), "no markdown was served, so none is claimed: {out}");
+		assert!(out.get("revision_date").is_none(), "absent, not null: {out}");
+	}
+
+	#[test]
+	fn json_wiki_pages_keep_their_markdown() {
+		let res = json!({"kind": "wikipage", "data": {"content_md": "# hi", "content_html": "<h1>hi</h1>", "revision_date": 1700000000}});
+		let out = project_wiki_page("rust", "faq", &res).unwrap();
+		assert_eq!(out["content_md"], "# hi");
+		assert_eq!(out["revision_date"], 1700000000);
+		assert!(out.get("content_html").is_none(), "one copy of the page is enough: {out}");
+	}
+
+	#[test]
+	fn missing_wiki_pages_are_errors() {
+		let err = project_wiki_page("rust", "nope", &json!({"reason": "PAGE_NOT_FOUND"})).unwrap_err();
+		assert!(err.contains("PAGE_NOT_FOUND") && err.contains("nope"), "{err}");
+		assert!(project_wiki_page("rust", "faq", &json!({"kind": "wikipage", "data": {}})).is_err());
+	}
+
+	#[test]
+	fn wiki_page_lists_are_never_silently_empty() {
+		let out = project_wiki_pages("buildapc", &json!({"kind": "wikipagelisting", "data": ["index", "faq"]})).unwrap();
+		assert_eq!(out["pages"], json!(["index", "faq"]));
+		assert_eq!(out["count"], 2);
+		let err = project_wiki_pages("x", &json!({"reason": "WIKI_DISABLED"})).unwrap_err();
+		assert!(err.contains("WIKI_DISABLED"), "{err}");
+		assert!(
+			project_wiki_pages("x", &json!({"kind": "wikipage", "data": {}})).is_err(),
+			"an answer without a list is not an empty wiki"
+		);
+	}
+}
+
 /// Other submissions of the same link -- Reddit's "other discussions".
 pub async fn get_duplicates(post_id: &str, limit: u64, after: Option<&str>) -> Result<Value, String> {
 	let id = extract_post_id(post_id)?;

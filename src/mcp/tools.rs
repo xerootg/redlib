@@ -683,6 +683,25 @@ pub async fn call(name: &str, args: &Value) -> Result<Value, String> {
 }
 
 #[cfg(test)]
+mod wiki_doc_tests {
+	use super::*;
+
+	fn description(name: &str) -> String {
+		let tools = definitions();
+		let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+		tool["description"].as_str().unwrap().to_string()
+	}
+
+	#[test]
+	fn wiki_docs_match_what_reddit_serves() {
+		let wiki = description("get_subreddit_wiki");
+		assert!(wiki.contains("content_html"), "pages mostly arrive as HTML now: {wiki}");
+		let revisions = description("get_wiki_revisions");
+		assert!(revisions.contains("logged-in"), "the model should know this needs a session: {revisions}");
+	}
+}
+
+#[cfg(test)]
 mod tests {
 	use super::*;
 	use std::collections::HashSet;

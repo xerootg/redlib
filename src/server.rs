@@ -344,7 +344,7 @@ impl Server {
 			}
 
 			// Forms are only posted from this instance's own pages; from another site they would change the visitor's settings.
-			if req.method() == Method::POST && is_cross_site(&req_headers) {
+			if is_cross_site_form(req.method(), &path, &req_headers) {
 				return new_boilerplate(def_headers, req_headers, 403, Body::from("Forbidden")).boxed();
 			}
 
@@ -427,6 +427,14 @@ impl Server {
 /// another program isn't one.
 pub fn is_cross_site(headers: &HeaderMap) -> bool {
 	headers.get("sec-fetch-site").is_some_and(|site| site == "cross-site")
+}
+
+/// Whether this is a form another site made the browser post. `/mcp` is not a
+/// form: browser clients on other origins call it by design, and it checks
+/// `Origin` against `REDLIB_MCP_ALLOWED_ORIGINS` itself.
+fn is_cross_site_form(method: &Method, path: &str, headers: &HeaderMap) -> bool {
+	let _ = path;
+	method == Method::POST && is_cross_site(headers)
 }
 
 async fn shutdown_signal() {
@@ -787,6 +795,37 @@ fn compress_body(compressor: CompressionType, body_bytes: Vec<u8>) -> Result<Vec
 	};
 
 	Ok(compressed)
+}
+
+/// The cross-site form guard must not stand in front of `/mcp`, which has its
+/// own `Origin` allowlist.
+#[cfg(test)]
+mod cross_site_form_tests {
+	use super::*;
+
+	fn cross_site() -> HeaderMap {
+		let mut headers = HeaderMap::new();
+		headers.insert("sec-fetch-site", header::HeaderValue::from_static("cross-site"));
+		headers
+	}
+
+	#[test]
+	fn a_cross_site_post_to_mcp_reaches_its_own_origin_check() {
+		assert!(!is_cross_site_form(&Method::POST, "/mcp", &cross_site()));
+	}
+
+	#[test]
+	fn cross_site_forms_are_still_refused() {
+		for path in ["/settings", "/r/rust/subscribe", "/settings/encoded-restore", "/mcpx", "/mcp/x"] {
+			assert!(is_cross_site_form(&Method::POST, path, &cross_site()), "{path}");
+		}
+	}
+
+	#[test]
+	fn own_and_non_post_requests_pass() {
+		assert!(!is_cross_site_form(&Method::POST, "/settings", &HeaderMap::new()));
+		assert!(!is_cross_site_form(&Method::GET, "/settings", &cross_site()));
+	}
 }
 
 #[cfg(test)]

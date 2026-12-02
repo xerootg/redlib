@@ -276,9 +276,10 @@ pub fn join_until_size_limit<T: std::fmt::Display>(vec: &[T]) -> Vec<std::string
 	result
 }
 
-/// Removes the cookies `{name}{number}`, `{name}{number + 1}`, ... for as long as the request has them
+/// Removes the cookies `{name}{number}`, `{name}{number + 1}`, ... for as long as the request has them,
+/// up to `{name}{MAX_NUMBERED_COOKIES}`, the last one `setting()` reads
 fn remove_numbered_cookies(req: &Request<Body>, response: &mut Response<Body>, name: &str, mut number: usize) {
-	while req.cookie(&format!("{name}{number}")).is_some() {
+	while number <= crate::utils::MAX_NUMBERED_COOKIES && req.cookie(&format!("{name}{number}")).is_some() {
 		response.remove_cookie(format!("{name}{number}"));
 		number += 1;
 	}

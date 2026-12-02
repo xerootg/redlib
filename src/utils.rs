@@ -1022,6 +1022,11 @@ pub fn deflate_decompress(i: Vec<u8>) -> Result<Vec<u8>, String> {
 	Ok(out)
 }
 
+/// The most numbered cookies (`subscriptions1`, `subscriptions2`, ...) read or removed per
+/// setting. A real cookie jar needs a handful; without a cap the client decides how often
+/// the loops over them run.
+pub(crate) const MAX_NUMBERED_COOKIES: usize = 64;
+
 /// Gets a `HashSet` of filters from the cookie in the given `Request`.
 pub fn get_filters(req: &Request<Body>) -> HashSet<String> {
 	setting(req, "filters").split('+').map(String::from).filter(|s| !s.is_empty()).collect::<HashSet<String>>()
@@ -1190,7 +1195,7 @@ pub fn setting(req: &Request<Body>, name: &str) -> String {
 		let mut subscriptions_number = 1;
 
 		// While whatever subscriptionsNUMBER cookie we're looking at has a value
-		while req.cookie(&format!("subscriptions{subscriptions_number}")).is_some() {
+		while subscriptions_number <= MAX_NUMBERED_COOKIES && req.cookie(&format!("subscriptions{subscriptions_number}")).is_some() {
 			// Push whatever subscriptionsNUMBER cookie we're looking at into the subscriptions string
 			subscriptions.push_str(req.cookie(&format!("subscriptions{subscriptions_number}")).unwrap().value());
 
@@ -1215,7 +1220,7 @@ pub fn setting(req: &Request<Body>, name: &str) -> String {
 		let mut filters_number = 1;
 
 		// While whatever filtersNUMBER cookie we're looking at has a value
-		while req.cookie(&format!("filters{filters_number}")).is_some() {
+		while filters_number <= MAX_NUMBERED_COOKIES && req.cookie(&format!("filters{filters_number}")).is_some() {
 			// Push whatever filtersNUMBER cookie we're looking at into the filters string
 			filters.push_str(req.cookie(&format!("filters{filters_number}")).unwrap().value());
 

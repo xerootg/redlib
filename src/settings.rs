@@ -458,7 +458,8 @@ fn set_cookies_method(req: Request<Body>, remove_cookies: bool) -> Response<Body
 		}
 
 		// While subscriptionsNUMBER= is in the string of cookies add a response removing that cookie
-		while cookies_string.contains(&format!("subscriptions{subscriptions_number_to_delete_from}=")) {
+		while subscriptions_number_to_delete_from <= crate::utils::MAX_NUMBERED_COOKIES && cookies_string.contains(&format!("subscriptions{subscriptions_number_to_delete_from}="))
+		{
 			// Remove that subscriptions cookie
 			response.remove_cookie(format!("subscriptions{subscriptions_number_to_delete_from}"));
 
@@ -473,7 +474,8 @@ fn set_cookies_method(req: Request<Body>, remove_cookies: bool) -> Response<Body
 		let mut subscriptions_number_to_delete_from = 1;
 
 		// While subscriptionsNUMBER= is in the string of cookies add a response removing that cookie
-		while cookies_string.contains(&format!("subscriptions{subscriptions_number_to_delete_from}=")) {
+		while subscriptions_number_to_delete_from <= crate::utils::MAX_NUMBERED_COOKIES && cookies_string.contains(&format!("subscriptions{subscriptions_number_to_delete_from}="))
+		{
 			// Remove that subscriptions cookie
 			response.remove_cookie(format!("subscriptions{subscriptions_number_to_delete_from}"));
 
@@ -509,7 +511,7 @@ fn set_cookies_method(req: Request<Body>, remove_cookies: bool) -> Response<Body
 		}
 
 		// While filtersNUMBER= is in the string of cookies add a response removing that cookie
-		while cookies_string.contains(&format!("filters{filters_number_to_delete_from}=")) {
+		while filters_number_to_delete_from <= crate::utils::MAX_NUMBERED_COOKIES && cookies_string.contains(&format!("filters{filters_number_to_delete_from}=")) {
 			// Remove that filters cookie
 			response.remove_cookie(format!("filters{filters_number_to_delete_from}"));
 
@@ -524,7 +526,7 @@ fn set_cookies_method(req: Request<Body>, remove_cookies: bool) -> Response<Body
 		let mut filters_number_to_delete_from = 1;
 
 		// While filtersNUMBER= is in the string of cookies add a response removing that cookie
-		while cookies_string.contains(&format!("filters{filters_number_to_delete_from}=")) {
+		while filters_number_to_delete_from <= crate::utils::MAX_NUMBERED_COOKIES && cookies_string.contains(&format!("filters{filters_number_to_delete_from}=")) {
 			// Remove that sfilters cookie
 			response.remove_cookie(format!("filters{filters_number_to_delete_from}"));
 

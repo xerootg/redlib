@@ -576,7 +576,7 @@ async fn new_boilerplate(
 	status: u16,
 	body: Body,
 ) -> Result<Response<Body>, String> {
-	match Response::builder().status(status).body(body) {
+	match Response::builder().status(status).header(header::CONTENT_TYPE, "text/plain; charset=utf-8").body(body) {
 		Ok(mut res) => {
 			let _ = compress_response(&req_headers, &mut res).await;
 
@@ -1062,6 +1062,25 @@ mod path_normalization_tests {
 		assert!(router.recognize("/GET/mcp").is_ok());
 		for raw in ["//mcp", "/mcp/", "///mcp"] {
 			assert!(router.recognize(&format!("/GET{raw}")).is_err(), "{raw}");
+		}
+	}
+}
+
+/// Audit finding #16: the plain-text error bodies need a Content-Type too.
+#[cfg(test)]
+mod boilerplate_content_type_tests {
+	use super::*;
+	use futures_lite::future::block_on;
+
+	#[test]
+	fn boilerplate_responses_declare_a_content_type() {
+		for status in [403, 404, 500] {
+			let res = block_on(new_boilerplate(HeaderMap::new(), HeaderMap::new(), status, Body::from("body"))).unwrap();
+			assert_eq!(
+				res.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+				Some("text/plain; charset=utf-8"),
+				"status {status}"
+			);
 		}
 	}
 }

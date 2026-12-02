@@ -224,6 +224,82 @@ pub struct Config {
 
 	#[serde(rename = "REDLIB_ENDPOINTS_DUPLICATES")]
 	pub(crate) endpoints_duplicates: Option<String>,
+
+	// --- OIDC authentication ---------------------------------------------
+	// These have no LIBREDDIT_ names: they never existed under the old name,
+	// and `has_legacy_name` keeps the legacy environment fallback off them.
+	/// Master switch. Auth is only enforced when this is `on`.
+	#[serde(rename = "REDLIB_OIDC_ENABLED")]
+	pub(crate) oidc_enabled: Option<String>,
+
+	/// Issuer URL, e.g. `https://authentik.example.com/application/o/redlib/`.
+	/// Discovery appends `.well-known/openid-configuration` to this.
+	#[serde(rename = "REDLIB_OIDC_ISSUER")]
+	pub(crate) oidc_issuer: Option<String>,
+
+	#[serde(rename = "REDLIB_OIDC_CLIENT_ID")]
+	pub(crate) oidc_client_id: Option<String>,
+
+	/// A credential, so it must never be serialized: `/info.json` serializes
+	/// the whole config.
+	#[serde(rename = "REDLIB_OIDC_CLIENT_SECRET")]
+	#[serde(skip_serializing)]
+	pub(crate) oidc_client_secret: Option<String>,
+
+	/// Absolute callback URL. Must exactly match a redirect URI registered
+	/// with the provider, e.g. `https://redlib.example.com/oidc/callback`.
+	#[serde(rename = "REDLIB_OIDC_REDIRECT_URI")]
+	pub(crate) oidc_redirect_uri: Option<String>,
+
+	/// Space-separated. Defaults to `openid profile email`.
+	#[serde(rename = "REDLIB_OIDC_SCOPES")]
+	pub(crate) oidc_scopes: Option<String>,
+
+	/// HMAC key for session cookies. Rotating it invalidates all sessions.
+	/// Anyone holding it can mint a session, so it is never serialized.
+	#[serde(rename = "REDLIB_OIDC_SESSION_SECRET")]
+	#[serde(skip_serializing)]
+	pub(crate) oidc_session_secret: Option<String>,
+
+	/// Session lifetime in seconds. Defaults to 86400 (24h).
+	#[serde(rename = "REDLIB_OIDC_SESSION_TTL")]
+	pub(crate) oidc_session_ttl: Option<String>,
+
+	/// Optional comma-separated group allowlist. When set, a valid login is
+	/// additionally required to carry one of these groups.
+	#[serde(rename = "REDLIB_OIDC_ALLOWED_GROUPS")]
+	pub(crate) oidc_allowed_groups: Option<String>,
+
+	/// Comma-separated CIDRs whose clients skip authentication entirely.
+	/// Not serialized: it maps out which addresses need no login.
+	#[serde(rename = "REDLIB_AUTH_BYPASS_CIDRS")]
+	#[serde(skip_serializing)]
+	pub(crate) auth_bypass_cidrs: Option<String>,
+
+	/// Comma-separated CIDRs of reverse proxies whose `X-Forwarded-For` we
+	/// trust. Anything not listed here has its XFF ignored, so a client
+	/// cannot forge a bypass address. Leave unset when not behind a proxy.
+	/// Not serialized, for the same reason as the bypass list.
+	#[serde(rename = "REDLIB_TRUSTED_PROXIES")]
+	#[serde(skip_serializing)]
+	pub(crate) trusted_proxies: Option<String>,
+
+	/// Bearer token the OIDC gate accepts on `/mcp` only, for MCP clients,
+	/// which cannot hold a session cookie.
+	/// Unset means no token is accepted at all. A credential, so it is never
+	/// serialized.
+	#[serde(rename = "REDLIB_MCP_TOKEN")]
+	#[serde(skip_serializing)]
+	pub(crate) mcp_token: Option<String>,
+
+	/// Bearer token the OIDC gate accepts for GET and HEAD requests, except on
+	/// `/settings`, `/mcp` and `/oidc` and everything under them, for
+	/// in-cluster services that only read pages.
+	/// Unset means no token is accepted at all. A credential, so it is never
+	/// serialized.
+	#[serde(rename = "REDLIB_READ_TOKEN")]
+	#[serde(skip_serializing)]
+	pub(crate) read_token: Option<String>,
 }
 
 impl Config {
@@ -262,10 +338,10 @@ impl Config {
 		let parse = |key: &str| -> Option<String> {
 			// Return the first non-`None` value
 			// If all are `None`, return `None`
-			let legacy_key = key.replace("REDLIB_", "LIBREDDIT_");
+			let legacy = || has_legacy_name(key).then(|| var(key.replace("REDLIB_", "LIBREDDIT_")).ok()).flatten();
 			var(key)
 				.ok()
-				.or_else(|| var(legacy_key).ok())
+				.or_else(legacy)
 				.or_else(|| get_setting_from_config(key, &config))
 				.map(|value| normalize_case(key, value))
 		};
@@ -328,6 +404,19 @@ impl Config {
 			endpoints_search: parse("REDLIB_ENDPOINTS_SEARCH"),
 			endpoints_wiki: parse("REDLIB_ENDPOINTS_WIKI"),
 			endpoints_duplicates: parse("REDLIB_ENDPOINTS_DUPLICATES"),
+			oidc_enabled: parse("REDLIB_OIDC_ENABLED"),
+			oidc_issuer: parse("REDLIB_OIDC_ISSUER"),
+			oidc_client_id: parse("REDLIB_OIDC_CLIENT_ID"),
+			oidc_client_secret: parse("REDLIB_OIDC_CLIENT_SECRET"),
+			oidc_redirect_uri: parse("REDLIB_OIDC_REDIRECT_URI"),
+			oidc_scopes: parse("REDLIB_OIDC_SCOPES"),
+			oidc_session_secret: parse("REDLIB_OIDC_SESSION_SECRET"),
+			oidc_session_ttl: parse("REDLIB_OIDC_SESSION_TTL"),
+			oidc_allowed_groups: parse("REDLIB_OIDC_ALLOWED_GROUPS"),
+			auth_bypass_cidrs: parse("REDLIB_AUTH_BYPASS_CIDRS"),
+			trusted_proxies: parse("REDLIB_TRUSTED_PROXIES"),
+			mcp_token: parse("REDLIB_MCP_TOKEN"),
+			read_token: parse("REDLIB_READ_TOKEN"),
 		}
 	}
 }
@@ -410,8 +499,28 @@ fn get_setting_from_config(name: &str, config: &Config) -> Option<String> {
 		"REDLIB_ENDPOINTS_SEARCH" => config.endpoints_search.clone(),
 		"REDLIB_ENDPOINTS_WIKI" => config.endpoints_wiki.clone(),
 		"REDLIB_ENDPOINTS_DUPLICATES" => config.endpoints_duplicates.clone(),
+		"REDLIB_OIDC_ENABLED" => config.oidc_enabled.clone(),
+		"REDLIB_OIDC_ISSUER" => config.oidc_issuer.clone(),
+		"REDLIB_OIDC_CLIENT_ID" => config.oidc_client_id.clone(),
+		"REDLIB_OIDC_CLIENT_SECRET" => config.oidc_client_secret.clone(),
+		"REDLIB_OIDC_REDIRECT_URI" => config.oidc_redirect_uri.clone(),
+		"REDLIB_OIDC_SCOPES" => config.oidc_scopes.clone(),
+		"REDLIB_OIDC_SESSION_SECRET" => config.oidc_session_secret.clone(),
+		"REDLIB_OIDC_SESSION_TTL" => config.oidc_session_ttl.clone(),
+		"REDLIB_OIDC_ALLOWED_GROUPS" => config.oidc_allowed_groups.clone(),
+		"REDLIB_AUTH_BYPASS_CIDRS" => config.auth_bypass_cidrs.clone(),
+		"REDLIB_TRUSTED_PROXIES" => config.trusted_proxies.clone(),
+		"REDLIB_MCP_TOKEN" => config.mcp_token.clone(),
+		"REDLIB_READ_TOKEN" => config.read_token.clone(),
 		_ => None,
 	}
+}
+
+/// Whether `key` may also be read from its `LIBREDDIT_` name. The auth
+/// settings never had one, so a stray variable under such a name must not
+/// switch authentication off, widen the bypass list or set a token.
+fn has_legacy_name(key: &str) -> bool {
+	!(key.starts_with("REDLIB_OIDC_") || matches!(key, "REDLIB_AUTH_BYPASS_CIDRS" | "REDLIB_TRUSTED_PROXIES" | "REDLIB_MCP_TOKEN" | "REDLIB_READ_TOKEN"))
 }
 
 /// Retrieves setting from environment variable or config file.
@@ -621,6 +730,37 @@ mod tests {
 	#[sealed_test(env = [("LIBREDDIT_SFW_ONLY", "on")])]
 	fn test_env_var_legacy() {
 		assert!(crate::utils::sfw_only())
+	}
+
+	#[test]
+	#[sealed_test(env = [
+		("LIBREDDIT_OIDC_ENABLED", "off"),
+		("LIBREDDIT_OIDC_ISSUER", "https://idp.example/"),
+		("LIBREDDIT_OIDC_CLIENT_ID", "id"),
+		("LIBREDDIT_OIDC_CLIENT_SECRET", "secret"),
+		("LIBREDDIT_OIDC_REDIRECT_URI", "https://redlib.example/oidc/callback"),
+		("LIBREDDIT_OIDC_SCOPES", "openid"),
+		("LIBREDDIT_OIDC_SESSION_SECRET", "0123456789abcdef0123456789abcdef"),
+		("LIBREDDIT_OIDC_SESSION_TTL", "60"),
+		("LIBREDDIT_OIDC_ALLOWED_GROUPS", "admins"),
+		("LIBREDDIT_AUTH_BYPASS_CIDRS", "0.0.0.0/0"),
+		("LIBREDDIT_TRUSTED_PROXIES", "0.0.0.0/0"),
+		("LIBREDDIT_MCP_TOKEN", "token"),
+		("LIBREDDIT_READ_TOKEN", "token"),
+	])]
+	fn test_auth_settings_have_no_legacy_names() {
+		// These never existed under LIBREDDIT_. A stray variable with such a
+		// name must not quietly switch auth off, widen the bypass or set a token.
+		let auth_keys: Vec<String> = serde_names("rename")
+			.into_iter()
+			.filter(|k| k.starts_with("REDLIB_OIDC_") || ["REDLIB_AUTH_BYPASS_CIDRS", "REDLIB_TRUSTED_PROXIES", "REDLIB_MCP_TOKEN", "REDLIB_READ_TOKEN"].contains(&k.as_str()))
+			.collect();
+		assert_eq!(auth_keys.len(), 13, "update the env list above: {auth_keys:?}");
+		let config = Config::load();
+		for key in &auth_keys {
+			assert!(var(key.replace("REDLIB_", "LIBREDDIT_")).is_ok(), "{key} has no legacy variable set above");
+			assert_eq!(get_setting_from_config(key, &config), None, "{key}");
+		}
 	}
 
 	#[test]

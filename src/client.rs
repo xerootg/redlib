@@ -610,6 +610,19 @@ pub async fn proxy(req: HyperRequest<Body>, format: &str) -> Result<HyperRespons
 	send_proxied(builder).await
 }
 
+/// The upstream headers the media proxy passes on. Anything else, such as
+/// `Location` or `Content-Security-Policy`, stays behind.
+const PROXY_RESPONSE_HEADERS: &[&str] = &[
+	"content-type",
+	"content-length",
+	"content-range",
+	"content-encoding",
+	"accept-ranges",
+	"cache-control",
+	"expires",
+	"last-modified",
+];
+
 /// Sends the upstream request of the media proxy and turns the answer into
 /// the response for the browser.
 async fn send_proxied(builder: wreq::RequestBuilder) -> Result<HyperResponse<Body>, String> {
@@ -651,9 +664,28 @@ async fn send_proxied(builder: wreq::RequestBuilder) -> Result<HyperResponse<Bod
 					.insert(wreq_header::CONTENT_TYPE, wreq_header::HeaderValue::from_static("application/octet-stream"));
 			}
 
+			// Browsers use the last type of a list or of repeated headers, so
+			// only a single type counts as media
+			let mut types = res.headers().get_all(wreq_header::CONTENT_TYPE).iter();
+			if types.next().is_some_and(|value| value.as_bytes().contains(&b',')) || types.next().is_some() {
+				res
+					.headers_mut()
+					.insert(wreq_header::CONTENT_TYPE, wreq_header::HeaderValue::from_static("application/octet-stream"));
+			}
+
+			// Nothing else of the upstream's is this origin's to say
+			let unwanted: Vec<_> = res.headers().keys().filter(|name| !PROXY_RESPONSE_HEADERS.contains(&name.as_str())).cloned().collect();
+			for name in unwanted {
+				res.headers_mut().remove(name);
+			}
+
 			res.into_hyper_response()
 		})
-		.map_err(|e| e.to_string())
+		.map_err(|e| {
+			// Not `e`: wreq puts the upstream URL in its errors.
+			dbg_msg!("proxy request failed: {}", e);
+			"Couldn't fetch the media".to_string()
+		})
 }
 
 /// Makes a GET request to Reddit at `path`. By default, this will honor HTTP

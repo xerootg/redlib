@@ -593,6 +593,35 @@ fn wiki_json(node: &Value, sub: &str) -> Result<Value, String> {
 	} }))
 }
 
+#[cfg(test)]
+mod wiki_route_tests {
+	use super::*;
+
+	#[test]
+	fn test_wiki_pages_json() {
+		let node = json_value!({ "__typename": "Subreddit", "wiki": { "index": { "status": "VALID", "pageTree": [
+			{ "path": "faq", "isPagePresent": true },
+			{ "path": "guides", "isPagePresent": false },
+			{ "path": "guides/cooling", "isPagePresent": true },
+		] } } });
+		let pages = wiki_pages_json(&node, "x").unwrap();
+		assert_eq!(pages["kind"], "wikipagelisting");
+		assert_eq!(pages["data"], json_value!(["faq", "guides/cooling"]), "folders without a page of their own are not pages");
+		let disabled = wiki_pages_json(&json_value!({ "__typename": "Subreddit", "wiki": { "index": { "status": "WIKI_DISABLED" } } }), "x").unwrap();
+		assert_eq!(disabled["reason"], "WIKI_DISABLED");
+		assert!(wiki_pages_json(&json_value!({ "__typename": "UnavailableSubreddit" }), "x").is_err());
+	}
+
+	/// GraphQL has no revision history, so it must pass instead of looking
+	/// for a page called "revisions". Answered before any request is made.
+	#[test]
+	fn test_wiki_revisions_are_left_to_other_backends() {
+		for path in ["/r/rust/wiki/revisions.json?limit=3&raw_json=1", "/r/rust/wiki/revisions/index.json?raw_json=1"] {
+			assert!(futures_lite::future::block_on(json(path, false)).is_none(), "{path}");
+		}
+	}
+}
+
 static HEADING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<h([1-6])>(.*?)</h[1-6]>").unwrap());
 static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]*>").unwrap());
 

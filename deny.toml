@@ -1,0 +1,26 @@
+# cargo-deny config for this fork. CI runs `cargo deny --all-features check
+# advisories` from the test job in .github/workflows/fork-container.yml
+# (audit finding #21); --all-features so optional-feature crates are checked
+# too. Only advisories are gated: licences and bans are not this fork's
+# concern. Every ignore below is a decision made in the audit, with the
+# reason next to it. Delete an entry as soon as the dependency moves on.
+
+[advisories]
+# Yanked crates fail the build; so does anything new in RustSec.
+yanked = "deny"
+# `unmaintained` defaults to workspace-only in cargo-deny >= 0.18, which
+# hides transitive crates. Check them all and list the accepted ones below.
+unmaintained = "all"
+ignore = [
+    # Unmaintained, no patched release exists to move to.
+    # bincode 1.3.x is a direct dependency; 2.x changes the format of
+    # exported settings codes and 3.0.0 is only a compile_error!, so
+    # dependabot ignores its major bumps too.
+    { id = "RUSTSEC-2025-0141", reason = "bincode 1.3.3 is unmaintained; the settings-code format is frozen on it" },
+    # humantime comes in through env_logger <- pretty_env_logger, which only
+    # formats log timestamps.
+    { id = "RUSTSEC-2026-0542", reason = "humantime is unmaintained; transitive via pretty_env_logger, formats log timestamps only" },
+    # chrono is used directly and comes in through rss/atom_syndication. RustSec
+    # names no replacement release to move to.
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; no patched release exists, used for feed and post dates" },
+]

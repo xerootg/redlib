@@ -17,7 +17,7 @@ describe the base (it dropped its FORK.md); this file describes ours.
 | `port-ci` | `nachtalb-base` | `.github/workflows/fork-container.yml`: gates on fmt, clippy and offline tests, then builds amd64 and arm64 images (plain build only, a trimmed copy of the base's `main-docker.yml`). |
 | `port-oidc` | `nachtalb-base` | Native OIDC login (`src/oidc.rs`), with the auth bypass CIDRs and the `/mcp` bearer token. |
 | `harden-oidc` | `port-oidc` | Fixes from a security review of the OIDC gate: redirect validation, fail-closed config parsing, X-Forwarded-For handling, ID-token checks, `__Host-` cookies, bearer token limited to `/mcp`, IdP timeouts. |
-| `port-mcp` | `nachtalb-base` | Model Context Protocol server at `/mcp` (`src/mcp/`), reading Reddit through the backend layer. |
+| `port-mcp` | `nachtalb-base` | Model Context Protocol server at `/mcp` (`src/mcp/`), reading Reddit through the backend layer; also lists a wiki's pages from GraphQL. |
 | `port-feat-multireddit` | `nachtalb-base` | `/user/<name>/m/<multi>` pages. |
 | `port-fix-video-playsinline` | `nachtalb-base` | `playsinline` on every `<video>`, so iOS doesn't force fullscreen. |
 | `port-fix-gallery-redirect` | `nachtalb-base` | `/gallery/<id>` redirects to the post. |
@@ -28,24 +28,27 @@ describe the base (it dropped its FORK.md); this file describes ours.
 | `port-fix-quarantine-access` | `nachtalb-base` | Explains why quarantined subreddits are empty without an account. |
 | `gate-exact-paths` | `harden-oidc` | The gate exempts exactly `/oidc/login`, `/oidc/callback`, `/oidc/logout` and `/healthz`, not every `/oidc/` path. |
 | `feat-read-token` | `gate-exact-paths` | `REDLIB_READ_TOKEN`: a bearer token for in-cluster readers (mcp-reddit), GET/HEAD only, never `/settings`, `/mcp` or `/oidc`. |
-| `fix-oidc-observability` | `gate-exact-paths` | Logs gate denials (rate-limited) and first passes per client, and keeps the query string across login. |
-| `fix-compress-dos` | `nachtalb-base` | No memoised Accept-Encoding, digest cache keys, brotli off the async worker at quality 5. |
-| `fix-settings-bounds` | `nachtalb-base` | Bounded settings-code decoding, capped inflate, a request body limit. |
-| `fix-safe-redirects` | `nachtalb-base` | One same-origin redirect check everywhere, settings links confirm before acting, cross-site POSTs refused. |
-| `fix-pref-validation` | `nachtalb-base` | Allowlisted preference values and subreddit names, so cookies can't carry attributes or odd API paths. |
-| `fix-user-listing-allowlist` | `nachtalb-base` | Account-only listings never reach a backend. Known gap: non-ASCII spellings of `mod`/`friends` (only matters with a Reddit session). |
-| `fix-proxy-hardening` | `nachtalb-base` | Media proxy host allowlist, outbound timeouts, redirect hop limit, header allowlist. |
+| `fix-oidc-observability` | `feat-read-token` | Logs gate denials (rate-limited) and first passes per client, keeps the query string across login, and normalises request paths until they stop changing. |
+| `fix-compress-dos` | `nachtalb-base` | Digest cache keys for compressed bodies, brotli off the async worker at quality 5. |
+| `fix-settings-bounds` | `nachtalb-base` | Settings codes with huge length prefixes are rejected instead of aborting the process. |
+| `fix-pref-validation` | `nachtalb-base` | Allowlisted preference values and subreddit names, so cookies can't carry attributes or odd API paths. A new setting needs an entry in `is_valid_pref` (`src/pref_validation.rs`). |
+| `fix-cookie-parse` | `nachtalb-base` | The Cookie header is parsed once per request, numbered subscription and filter cookies are capped at 64, and comments share one copy of the preferences. |
+| `fix-proxy-hardening` | `nachtalb-base` | Outbound connect and read-idle timeouts, a redirect hop limit, an allowlist of upstream headers, and proxy errors that don't name the upstream URL. |
 | `fix-info-allowlist` | `nachtalb-base` | `/info` and `/info.json` show an explicit allowlist of settings, so new fields stay private by default. |
 | `fix-html-charset` | `nachtalb-base` | `charset=utf-8` on every HTML response, `<meta charset>` first. |
-| `fix-robustness` | `nachtalb-base` | Byte-bounded fetch cache with normalised keys, no `process::exit` on OAuth refresh failure, assorted panics and parsing fixes. |
+| `fix-robustness` | `nachtalb-base` | Byte-bounded fetch and comment caches with normalised keys, no `process::exit` on OAuth refresh failure, assorted panics and parsing fixes. |
 | `fix-ci-supply-chain` | `port-ci` | Actions and base images pinned by digest, a Dependabot `docker` entry, `scripts/check-fork-ci.sh`, `deny.toml` and `cargo deny --all-features check advisories` in CI. |
 | `fix-ci-network-tests` | `fix-ci-supply-chain` | `scripts/network-tests.txt` and `scripts/network-tests.sh`: the gating job skips tests that call Reddit, a non-gating `live` job runs them. |
 | `fix-rustsec-2026-11` | `fix-ci-network-tests` | `deny.toml` accepts the unmaintained humantime and chrono advisories (url, cookie and pulldown-cmark are already patched in the base's lockfile). |
 | `port-docs` | `nachtalb-base` | This file. |
 
-<!-- sync 2026-12: integrator updates the rest of this table -->
+Dropped, because the base now does the same:
 
-Not merged yet: `fix-cookie-parse` (numbered-cookie parsing; its review found remaining linear work and a flaky test).
+| Branch | Dropped | Covered by |
+|---|---|---|
+| `fix-safe-redirects` | 2026-12 sync | The base's local-redirect check in `redirect()` and its cross-site settings check. The base is looser in two places: a `Sec-Fetch-Site: same-site` request counts as its own, and settings links act on a GET that isn't cross-site. |
+| `fix-user-listing-allowlist` | 2026-12 sync | The base requests only overview, submitted and comments user listings, and only listing sorts. With a Reddit session cookie configured it would still pass `/r/mod`, `/r/friends` and `/user/me` to the session; this fork never sets one. |
+| `port-gql-http1` | 2026-12 sync | Nachtalb a45c8b9 (GraphQL over HTTP/1.1), which that branch cherry-picked. |
 
 Every carried branch is one or more pairs of commits: a test that fails
 without the change, then the change. Keep it that way, so a branch can be
@@ -53,16 +56,34 @@ dropped, rebased or offered upstream on its own.
 
 ## Syncing with Nachtalb
 
+Carried branches are rebuilt on the new base, not merged with it, so each
+stays a short, reviewable diff against Nachtalb's code:
+
 ```bash
 git fetch nachtalb main
-git branch -f nachtalb-base nachtalb/main
-git switch deploy
-git merge nachtalb-base          # resolve, then run the checks below
+git branch -f nachtalb-next nachtalb/main
+# For each carried branch: rebase it onto nachtalb-next (or onto the carried
+# branch it is based on), then run the checks below. First check whether the
+# base now does the same thing: apply the branch's test commits to the base;
+# if they pass, drop the branch and record it in the table above.
+git switch -c deploy-next nachtalb-next
+git merge <each carried branch>      # in the order of the table
 ```
 
-When a carried branch conflicts badly, rebase that branch onto the new
-`nachtalb-base` and re-merge it instead of fixing it inside the merge.
-If Nachtalb adopts one of our changes, drop the branch and record it here.
+`deploy` is protected against force-pushes, so join the rebuilt tree to it
+with a merge commit that takes `deploy-next`'s tree unchanged:
+
+```bash
+git branch sync-YYYY-MM "$(git commit-tree deploy-next^{tree} -p deploy -p deploy-next -m 'Sync with Nachtalb/redlib ...')"
+```
+
+Open a pull request from that branch into `deploy`, get it reviewed, and
+merge it. Then move `nachtalb-base` to the new base and force-push the
+rebuilt carried branches, tagging the old tips `archive/YYYY-MM/<branch>`.
+
+Between syncs, a fix that can't wait is a pull request into `deploy` from
+a new carried branch (cherry-pick Nachtalb's commit with `-x` when the fix
+is theirs).
 
 Turn on `git config rerere.enabled true`: the same conflicts come back on
 every sync, and rerere replays the earlier resolution.

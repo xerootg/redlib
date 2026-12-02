@@ -957,6 +957,97 @@ mod outbound_timeout_tests {
 }
 
 #[cfg(test)]
+mod proxy_response_tests {
+	use super::*;
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+	/// A local media host that answers every request with `head` and a short body.
+	async fn media_host(head: &'static str) -> SocketAddr {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		tokio::spawn(async move {
+			loop {
+				let Ok((mut stream, _)) = listener.accept().await else { return };
+				tokio::spawn(async move {
+					let mut buf = vec![0u8; 4096];
+					let _ = stream.read(&mut buf).await;
+					let _ = stream
+						.write_all(format!("HTTP/1.1 200 OK\r\n{head}Content-Length: 4\r\nConnection: close\r\n\r\nbody").as_bytes())
+						.await;
+				});
+			}
+		});
+		addr
+	}
+
+	async fn proxied(head: &'static str) -> HyperResponse<Body> {
+		let addr = media_host(head).await;
+		let client = WreqClient::builder().build().unwrap();
+		send_proxied(client.get(format!("http://{addr}/a.jpg"))).await.unwrap()
+	}
+
+	#[test]
+	fn test_media_passes_with_only_its_own_headers() {
+		block_on_shared(async {
+			let res = proxied(
+				"Content-Type: image/jpeg\r\nCache-Control: max-age=60\r\nLast-Modified: Wed, 21 Oct 2026 07:28:00 GMT\r\nAccept-Ranges: bytes\r\n\
+				Set-Cookie: session=attacker; Path=/\r\nLocation: https://example.com/\r\nContent-Security-Policy: default-src *\r\n\
+				Access-Control-Allow-Origin: *\r\nContent-Disposition: attachment\r\nAlt-Svc: h3=\":443\"\r\nX-Reddit-Cache: HIT\r\nServer: snooserv\r\n",
+			)
+			.await;
+			assert_eq!(res.status().as_u16(), 200);
+			for kept in ["Content-Type", "Content-Length", "Cache-Control", "Last-Modified", "Accept-Ranges"] {
+				assert!(res.headers().contains_key(kept), "{kept} was dropped");
+			}
+			for dropped in [
+				"Set-Cookie",
+				"Location",
+				"Content-Security-Policy",
+				"Access-Control-Allow-Origin",
+				"Content-Disposition",
+				"Alt-Svc",
+				"X-Reddit-Cache",
+				"Server",
+			] {
+				assert!(!res.headers().contains_key(dropped), "{dropped} was passed through");
+			}
+		});
+	}
+
+	/// Browsers take the last valid type of a comma separated list or of
+	/// repeated headers, so one that starts with a media type can still end
+	/// as a page or a script.
+	#[test]
+	fn test_a_list_or_repeat_of_content_types_is_a_download() {
+		block_on_shared(async {
+			for head in [
+				"Content-Type: image/png, text/html\r\n",
+				"Content-Type: image/png; x=1,text/javascript\r\n",
+				"Content-Type: image/png\r\nContent-Type: text/html\r\n",
+			] {
+				let res = proxied(head).await;
+				let types: Vec<_> = res.headers().get_all(header::CONTENT_TYPE).iter().collect();
+				assert_eq!(types, ["application/octet-stream"], "{head:?}");
+			}
+			let res = proxied("Content-Type: image/png\r\n").await;
+			assert_eq!(res.headers().get(header::CONTENT_TYPE).unwrap(), "image/png");
+		});
+	}
+
+	/// wreq names the URL it failed to fetch in its errors.
+	#[test]
+	fn test_a_failed_request_does_not_name_its_target() {
+		block_on_shared(async {
+			let client = WreqClient::builder().build().unwrap();
+			// Nothing listens on port 1
+			let result = send_proxied(client.get("http://127.0.0.1:1/secret-path.jpg")).await;
+			let error = result.err().expect("nothing answered");
+			assert!(!error.contains("127.0.0.1") && !error.contains("secret-path"), "the error repeats the target: {error}");
+		});
+	}
+}
+
+#[cfg(test)]
 mod proxy_stream_tests {
 	use super::*;
 	use http_body_util::BodyExt;

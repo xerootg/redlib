@@ -236,9 +236,27 @@ impl RequestExt for Request<Body> {
 	}
 
 	fn cookie(&self, name: &str) -> Option<Cookie<'_>> {
-		self.cookies().into_iter().find(|c| c.name() == name)
+		let Some(jar) = self.extensions().get::<CookieJar>() else {
+			return self.cookies().into_iter().find(|c| c.name() == name);
+		};
+		let cookies = jar.0.get_or_init(|| {
+			let mut by_name = std::collections::HashMap::new();
+			for cookie in self.cookies() {
+				// The first cookie of a name wins, as it does without a jar
+				by_name.entry(cookie.name().to_owned()).or_insert_with(|| cookie.value().to_owned());
+			}
+			by_name
+		});
+		cookies.get(name).map(|value| Cookie::new(name.to_owned(), value.as_str()))
 	}
 }
+
+/// A request's cookies by name, parsed from its `Cookie` header the first time one is
+/// looked up. The server gives every request it routes an empty jar, so a page parses the
+/// header once however many settings it reads: the header is the client's and can be
+/// hundreds of kilobytes. A request without a jar parses it on every lookup.
+#[derive(Clone, Default)]
+pub struct CookieJar(std::sync::OnceLock<std::collections::HashMap<String, String>>);
 
 #[cfg(test)]
 thread_local! {
@@ -426,6 +444,7 @@ impl Server {
 				Ok(found) => {
 					let mut parammed = req;
 					parammed.set_params(found.params().clone());
+					parammed.extensions_mut().insert(CookieJar::default());
 
 					// Run the route's function
 					let func = (found.handler().to_owned().to_owned())(parammed);

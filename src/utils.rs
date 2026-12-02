@@ -1253,6 +1253,61 @@ pub fn setting_or_default(req: &Request<Body>, name: &str, default: String) -> S
 	}
 }
 
+/// Audit finding 1: `subscriptions` and `filters` are joined from as many numbered cookies
+/// (`subscriptions1`, `subscriptions2`, ...) as the client sends, so a forged header decides
+/// how much work a page is.
+#[cfg(test)]
+mod numbered_cookie_tests {
+	use super::{setting, Preferences};
+	use crate::body::Body;
+	use crate::server::COOKIE_HEADER_PARSES;
+	use hyper::Request;
+
+	fn request_with_cookies(cookies: &str) -> Request<Body> {
+		Request::builder().uri("/").header("Cookie", cookies).body(Body::empty()).unwrap()
+	}
+
+	// The security audit's payload, each cookie holding one name: "name=a+; name1=a+; ...; name{count-1}=a+"
+	fn numbered_cookies(name: &str, count: usize) -> String {
+		let mut cookies = format!("{name}=a+");
+		for n in 1..count {
+			cookies.push_str(&format!("; {name}{n}=a+"));
+		}
+		cookies
+	}
+
+	#[test]
+	fn setting_joins_numbered_cookies_in_order() {
+		let req = request_with_cookies("subscriptions=rust+linux+; subscriptions1=pics; filters=news+; filters1=bestof; filters3=gap");
+		assert_eq!(setting(&req, "subscriptions"), "rust+linux+pics");
+		assert_eq!(setting(&req, "filters"), "news+bestof");
+	}
+
+	#[test]
+	fn setting_reads_at_most_64_numbered_cookies() {
+		for name in ["subscriptions", "filters"] {
+			let req = request_with_cookies(&numbered_cookies(name, 1000));
+			// The unnumbered cookie plus name1..=name64
+			assert_eq!(setting(&req, name).split('+').filter(|sub| !sub.is_empty()).count(), 65, "{name}");
+		}
+	}
+
+	/// Header parses `Preferences::new` needs for a request with `count` numbered cookies of each kind
+	fn parses_for(count: usize) -> usize {
+		let req = request_with_cookies(&format!("{}; {}", numbered_cookies("subscriptions", count), numbered_cookies("filters", count)));
+		let before = COOKIE_HEADER_PARSES.get();
+		let prefs = Preferences::new(&req);
+		assert_eq!((prefs.subscriptions.len(), prefs.filters.len()), (65, 65));
+		COOKIE_HEADER_PARSES.get() - before
+	}
+
+	/// Even for a request without the server's cookie jar, more cookies must not mean more passes over the header
+	#[test]
+	fn preferences_work_does_not_grow_with_the_number_of_cookies() {
+		assert_eq!(parses_for(100), parses_for(1000));
+	}
+}
+
 /// Detect and redirect in the event of a random subreddit
 pub async fn catch_random(sub: &str, additional: &str) -> Result<Response<Body>, String> {
 	if sub == "random" || sub == "randnsfw" {

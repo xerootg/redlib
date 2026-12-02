@@ -284,6 +284,39 @@ fn remove_numbered_cookies(req: &Request<Body>, response: &mut Response<Body>, n
 	}
 }
 
+#[cfg(test)]
+mod numbered_cookie_removal_tests {
+	use super::remove_numbered_cookies;
+	use crate::body::Body;
+	use hyper::{Request, Response};
+
+	// The security audit's payload: "name=a; name1=a; ...; name{count-1}=a"
+	fn request_with_numbered_cookies(name: &str, count: usize) -> Request<Body> {
+		let mut cookies = format!("{name}=a");
+		for n in 1..count {
+			cookies.push_str(&format!("; {name}{n}=a"));
+		}
+		Request::builder().uri("/").header("Cookie", cookies).body(Body::empty()).unwrap()
+	}
+
+	fn removed(req: &Request<Body>, start: usize) -> usize {
+		let mut response = Response::new(Body::empty());
+		remove_numbered_cookies(req, &mut response, "subscriptions", start);
+		response.headers().get_all("Set-Cookie").iter().count()
+	}
+
+	/// Audit finding 1: one lookup and one `Set-Cookie` per numbered cookie the client sent
+	#[test]
+	fn removing_numbered_cookies_is_capped() {
+		let req = request_with_numbered_cookies("subscriptions", 1000);
+		assert_eq!(removed(&req, 1), 64);
+		assert_eq!(removed(&req, 60), 5);
+		assert_eq!(removed(&req, 65), 0);
+		// and stops at the first missing number
+		assert_eq!(removed(&request_with_numbered_cookies("subscriptions", 10), 1), 9);
+	}
+}
+
 // Sub, filter, unfilter, or unsub by setting subscription cookie using response "Set-Cookie" header
 pub async fn subscriptions_filters(req: Request<Body>) -> Result<Response<Body>, String> {
 	let sub = req.param("sub").unwrap_or_default();

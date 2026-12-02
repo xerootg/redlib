@@ -3,7 +3,7 @@ name: Fork container build
 # This fork's own image build. It is a trimmed copy of main-docker.yml, kept
 # in a separate file so merges from Nachtalb/redlib never conflict with it.
 # Pushes to `deploy` publish ghcr.io/<owner>/redlib:sha-<short> for the
-# architectures the cluster runs (amd64 and arm64).
+# architectures the cluster runs (amd64 and arm64), plain build only.
 
 on:
   push:
@@ -13,6 +13,9 @@ on:
 concurrency:
   group: fork-container-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  SHA: ${{ github.sha }}
 
 # No job gets a token scope it does not ask for. Third-party actions are
 # pinned by commit SHA (the tag is in the comment); dependabot keeps them
@@ -29,8 +32,10 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # The SHA is the `stable` branch; the toolchain comes from the input.
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
           components: clippy, rustfmt
@@ -39,7 +44,7 @@ jobs:
         run: scripts/check-fork-ci.sh
       # Fails on any RustSec advisory that deny.toml does not list as accepted.
       - name: Advisories
-        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check advisories
           arguments: --all-features
@@ -63,7 +68,9 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -82,20 +89,20 @@ jobs:
         platform:
           - linux/amd64
           - linux/arm64
-        flavor: [plain]
     steps:
       - name: Prepare
         run: |
           echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+          # What the binary in the image reports as its version.
+          echo "IMAGE_VERSION=dev-${SHA::7}" >> "$GITHUB_ENV"
           platform=${{ matrix.platform }}
-          pair=${platform//\//-}
-          [ "${{ matrix.flavor }}" = obscura ] && pair=$pair-obscura
-          echo "PLATFORM_PAIR=$pair" >> "$GITHUB_ENV"
-          arch=${platform#linux/}
-          echo "CACHE_ARCH=${arch//\//}" >> "$GITHUB_ENV"
+          echo "PLATFORM_PAIR=${platform//\//-}" >> "$GITHUB_ENV"
+          echo "CACHE_ARCH=${platform#linux/}" >> "$GITHUB_ENV"
 
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Docker meta
         id: meta
@@ -105,6 +112,8 @@ jobs:
           labels: |
             org.opencontainers.image.description=Private front-end for Reddit
             org.opencontainers.image.licenses=AGPL-3.0-only
+            org.opencontainers.image.revision=${{ env.SHA }}
+            org.opencontainers.image.version=${{ env.IMAGE_VERSION }}
 
       - name: Set up Docker Buildx
         id: buildx
@@ -133,7 +142,7 @@ jobs:
             }
 
       - name: Login to GHCR
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -147,8 +156,7 @@ jobs:
           file: Dockerfile.distroless
           platforms: ${{ matrix.platform }}
           build-args: |
-            GIT_HASH=${{ github.sha }}
-            OBSCURA=${{ matrix.flavor == 'obscura' }}
+            GIT_HASH=${{ env.SHA }}
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=registry,ref=${{ env.IMAGE }}-buildcache:${{ env.PLATFORM_PAIR }}
@@ -163,7 +171,7 @@ jobs:
       - name: Upload digest
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: digests-${{ matrix.flavor }}-${{ env.PLATFORM_PAIR }}
+          name: digests-${{ env.PLATFORM_PAIR }}
           path: ${{ runner.temp }}/digests/*
           if-no-files-found: error
           retention-days: 1
@@ -173,22 +181,21 @@ jobs:
     needs: build
     permissions:
       packages: write
-    strategy:
-      matrix:
-        flavor: [plain]
     steps:
       - name: Prepare
-        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+        run: |
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+          echo "TAG=sha-${SHA::7}" >> "$GITHUB_ENV"
 
       - name: Download digests
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: ${{ runner.temp }}/digests
-          pattern: digests-${{ matrix.flavor }}-*
+          pattern: digests-linux-*
           merge-multiple: true
 
       - name: Login to GHCR
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -197,21 +204,12 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Docker meta
-        id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: ${{ env.IMAGE }}
-          flavor: suffix=${{ matrix.flavor == 'obscura' && '-obscura' || '' }},onlatest=true
-          tags: |
-            type=sha
-            type=raw,value=latest,enable={{is_default_branch}}
-
       - name: Create manifest list and push
         working-directory: ${{ runner.temp }}/digests
         run: |
-          docker buildx imagetools create $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
-            $(printf '${{ env.IMAGE }}@sha256:%s ' *)
+          args=(-t "$IMAGE:$TAG")
+          for digest in *; do args+=("$IMAGE@sha256:$digest"); done
+          docker buildx imagetools create "${args[@]}"
 
       - name: Inspect image
-        run: docker buildx imagetools inspect ${{ env.IMAGE }}:${{ steps.meta.outputs.version }}
+        run: docker buildx imagetools inspect "$IMAGE:$TAG"

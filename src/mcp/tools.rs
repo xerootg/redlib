@@ -354,7 +354,7 @@ Several may be combined with '+' to read them as one feed, e.g. 'rust+golang+cpp
 		tool(
 			"get_subreddit_wiki",
 			"Read a subreddit wiki",
-			"Fetch a wiki page's markdown, or list available pages when `page` is omitted. Community FAQs and detailed rules usually live here.",
+			"Fetch a wiki page, or list the paths of all pages when `page` is omitted. The page comes as markdown in `content_md` or, more often, as HTML in `content_html`. Community FAQs and detailed rules usually live here.",
 			schema(
 				json!({
 					"subreddit": s("Subreddit name."),
@@ -476,7 +476,7 @@ Several may be combined with '+' to read them as one feed, e.g. 'rust+golang+cpp
 		tool(
 			"get_wiki_revisions",
 			"Get wiki edit history",
-			"List revisions to a subreddit's wiki, either across all pages or for one page. Use this to see when community rules or FAQs last changed.",
+			"List revisions to a subreddit's wiki, either across all pages or for one page. Use this to see when community rules or FAQs last changed. Reddit only serves this to logged-in sessions, so it fails on a server without one.",
 			schema(
 				json!({
 					"subreddit": s("Subreddit name."),
@@ -679,6 +679,25 @@ pub async fn call(name: &str, args: &Value) -> Result<Value, String> {
 		"get_wiki_revisions" => reddit::get_wiki_revisions(&req_str(args, "subreddit")?, opt_str(args, "page").as_deref(), limit_of(args)).await,
 		"reddit_api_raw" => reddit::raw_api(&req_str(args, "path")?).await,
 		other => Err(format!("unimplemented tool: {other}")),
+	}
+}
+
+#[cfg(test)]
+mod wiki_doc_tests {
+	use super::*;
+
+	fn description(name: &str) -> String {
+		let tools = definitions();
+		let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+		tool["description"].as_str().unwrap().to_string()
+	}
+
+	#[test]
+	fn wiki_docs_match_what_reddit_serves() {
+		let wiki = description("get_subreddit_wiki");
+		assert!(wiki.contains("content_html"), "pages mostly arrive as HTML now: {wiki}");
+		let revisions = description("get_wiki_revisions");
+		assert!(revisions.contains("logged-in"), "the model should know this needs a session: {revisions}");
 	}
 }
 

@@ -38,10 +38,14 @@ struct UserTemplate {
 // FUNCTIONS
 pub async fn profile(req: Request<Body>) -> Result<Response<Body>, String> {
 	let listing = req.param("listing").unwrap_or_else(|| "overview".to_string());
-
 	// Saved, upvoted, etc. only exist for the logged-in owner, which anonymous Redlib never is
 	if is_account_only_user_listing(&listing) {
 		return error(req, ACCOUNT_ONLY_MSG).await;
+	}
+	// The listing becomes part of the path requested from Reddit, which serves a
+	// session its own account's private listings (saved, upvoted, hidden) too.
+	if !RSS_USER_LISTINGS.contains(&listing.as_str()) {
+		return error(req, "Nothing here").await;
 	}
 
 	// Build the Reddit JSON API path
@@ -182,7 +186,27 @@ pub async fn rss(req: Request<Body>) -> Result<Response<Body>, String> {
 }
 
 #[cfg(test)]
-mod tests {
+mod account_only_tests {
+	use super::*;
+
+	#[tokio::test]
+	async fn test_private_listings_say_they_need_an_account() {
+		for listing in ["saved", "upvoted", "downvoted", "hidden"] {
+			let mut req = Request::new(Body::empty());
+			let mut params = route_recognizer::Params::new();
+			params.insert("name".to_string(), "spez".to_string());
+			params.insert("listing".to_string(), listing.to_string());
+			req.set_params(params);
+			// answered before any request to Reddit
+			let response = profile(req).await.unwrap();
+			let body = response.into_body().collect_bytes().await.unwrap();
+			assert!(String::from_utf8_lossy(&body).contains("needs a Reddit account"), "{listing}");
+		}
+	}
+}
+
+#[cfg(test)]
+mod hidden_history_tests {
 	use super::*;
 
 	fn render(history_hidden: bool, no_posts: bool) -> String {
@@ -233,6 +257,27 @@ mod tests {
 		let html = render(false, true);
 		assert!(html.contains("<center>No posts were found.</center>"));
 		assert!(!html.contains("hidden their post and comment history"));
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[tokio::test]
+	async fn test_only_public_listings_are_requested() {
+		for listing in ["about%2fmodqueue", "friends"] {
+			let mut req = Request::new(Body::empty());
+			let mut params = route_recognizer::Params::new();
+			params.insert("name".to_string(), "spez".to_string());
+			params.insert("listing".to_string(), listing.to_string());
+			req.set_params(params);
+			// answered before any request to Reddit
+			let response = profile(req).await.unwrap();
+			assert_eq!(response.status(), 404, "{listing}");
+			let body = response.into_body().collect_bytes().await.unwrap();
+			assert!(String::from_utf8_lossy(&body).contains("Nothing here"), "{listing}");
+		}
 	}
 
 	#[test]

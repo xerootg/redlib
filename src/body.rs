@@ -35,42 +35,19 @@ impl Body {
 	pub async fn collect_bytes(self) -> Result<Bytes, BoxError> {
 		Ok(self.0.collect().await?.to_bytes())
 	}
-}
 
-/// Why [`Body::collect_bytes_limited`] gave up.
-#[derive(Debug)]
-pub enum CollectError {
-	/// The body is larger than the limit.
-	TooLarge,
-	Other(BoxError),
-}
-
-impl std::fmt::Display for CollectError {
-	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		match self {
-			Self::TooLarge => write!(f, "Request body too large"),
-			Self::Other(e) => write!(f, "Failed to get bytes from request body: {e}"),
-		}
-	}
-}
-
-impl Body {
-	/// Like `collect_bytes`, but stops reading once the body exceeds `limit` bytes.
-	/// For bodies a client sends; never buffer those unbounded.
-	///
-	/// Written as a frame loop rather than `http_body_util::Limited`: its error
-	/// conversion trips a rustc higher-ranked-lifetime bug inside the route closures.
-	pub async fn collect_bytes_limited(mut self, limit: usize) -> Result<Bytes, CollectError> {
-		let mut collected = Vec::new();
+	/// `collect_bytes` for a client's body: fails once it is larger than `limit` bytes instead of buffering it all.
+	pub async fn collect_bytes_up_to(mut self, limit: usize) -> Result<Bytes, BoxError> {
+		let mut bytes = Vec::new();
 		while let Some(frame) = self.0.frame().await {
-			if let Ok(data) = frame.map_err(CollectError::Other)?.into_data() {
-				if data.len() > limit - collected.len() {
-					return Err(CollectError::TooLarge);
+			if let Ok(data) = frame?.into_data() {
+				if bytes.len() + data.len() > limit {
+					return Err("body is too large".into());
 				}
-				collected.extend_from_slice(&data);
+				bytes.extend_from_slice(&data);
 			}
 		}
-		Ok(collected.into())
+		Ok(bytes.into())
 	}
 }
 
@@ -137,31 +114,6 @@ impl From<std::borrow::Cow<'static, [u8]>> for Body {
 }
 
 #[cfg(test)]
-mod limit_tests {
-	use super::*;
-	use futures_lite::future::block_on;
-
-	#[test]
-	fn limited_collect_passes_bodies_within_the_limit() {
-		assert_eq!(block_on(Body::from("hello").collect_bytes_limited(5)).unwrap(), Bytes::from_static(b"hello"));
-	}
-
-	#[test]
-	fn limited_collect_stops_at_the_limit() {
-		assert!(matches!(block_on(Body::from("hello!").collect_bytes_limited(5)), Err(CollectError::TooLarge)));
-		// A stream is cut off after the chunk that crosses the limit, not read to the end.
-		let chunks = futures_lite::stream::iter((0..1000).map(|_| Ok::<_, std::io::Error>(Bytes::from_static(&[0u8; 1024]))));
-		assert!(matches!(block_on(Body::from_stream(chunks).collect_bytes_limited(4096)), Err(CollectError::TooLarge)));
-	}
-
-	#[test]
-	fn limited_collect_reports_body_errors_as_other() {
-		let chunks = futures_lite::stream::iter(vec![Err::<Bytes, _>(std::io::Error::other("boom"))]);
-		assert!(matches!(block_on(Body::from_stream(chunks).collect_bytes_limited(16)), Err(CollectError::Other(_))));
-	}
-}
-
-#[cfg(test)]
 mod tests {
 	use super::*;
 	use futures_lite::future::block_on;
@@ -171,6 +123,14 @@ mod tests {
 		let body = Body::from("hello world".to_string());
 		assert_eq!(http_body::Body::size_hint(&body).exact(), Some(11));
 		assert_eq!(block_on(body.collect_bytes()).unwrap(), Bytes::from_static(b"hello world"));
+	}
+
+	#[test]
+	fn limited_collect_refuses_a_larger_body() {
+		assert_eq!(block_on(Body::from("hello".to_string()).collect_bytes_up_to(5)).unwrap(), Bytes::from_static(b"hello"));
+		assert!(block_on(Body::from("hello!".to_string()).collect_bytes_up_to(5)).is_err());
+		let chunks = futures_lite::stream::iter(vec![Ok::<_, std::io::Error>(Bytes::from_static(b"abc")), Ok(Bytes::from_static(b"def"))]);
+		assert!(block_on(Body::from_stream(chunks).collect_bytes_up_to(5)).is_err());
 	}
 
 	#[test]

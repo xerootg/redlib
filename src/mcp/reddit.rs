@@ -1112,32 +1112,86 @@ pub async fn get_wiki(sub: &str, page: Option<&str>) -> Result<Value, String> {
 	}
 
 	match page.map(str::trim).filter(|p| !p.is_empty()) {
-		Some(page) => {
-			let res = get(format!("/r/{sub}/wiki/{page}.json?raw_json=1"), true).await?;
+		Some(page) => project_wiki_page(&sub, page, &get(format!("/r/{sub}/wiki/{page}.json?raw_json=1"), true).await?),
+		None => project_wiki_pages(&sub, &get(format!("/r/{sub}/wiki/pages.json?raw_json=1"), true).await?),
+	}
+}
 
-			// A missing page comes back 200 with {"message": "Not Found",
-			// "reason": "PAGE_NOT_FOUND"} rather than an HTTP error. Without
-			// this check the projection below would happily emit
-			// content_md: null, which reads as "the page exists but is empty".
-			if let Some(reason) = str_of(&res, "reason") {
-				return Err(format!("wiki page {page:?} in r/{sub} is unavailable: {reason}"));
-			}
+/// One wiki page. A session backend answers with Reddit's markdown; GraphQL
+/// only has the page rendered to HTML, so that is passed on under its own name.
+fn project_wiki_page(sub: &str, page: &str, res: &Value) -> Result<Value, String> {
+	// A missing page comes back 200 with {"message": "Not Found",
+	// "reason": "PAGE_NOT_FOUND"} rather than an HTTP error. Without
+	// this check the projection below would happily emit
+	// content_md: null, which reads as "the page exists but is empty".
+	if let Some(reason) = str_of(res, "reason") {
+		return Err(format!("wiki page {page:?} in r/{sub} is unavailable: {reason}"));
+	}
 
-			let d = res.get("data").unwrap_or(&res);
-			let content = str_of(d, "content_md").ok_or_else(|| format!("wiki page {page:?} in r/{sub} returned no content"))?;
+	let d = res.get("data").unwrap_or(res);
+	let (key, content) = ["content_md", "content_html"]
+		.into_iter()
+		.find_map(|key| Some((key, str_of(d, key)?)))
+		.ok_or_else(|| format!("wiki page {page:?} in r/{sub} returned no content"))?;
 
-			Ok(json!({
-				"subreddit": sub,
-				"page": page,
-				"content_md": content,
-				"revision_date": num_of(d, "revision_date"),
-			}))
-		}
-		None => {
-			let res = get(format!("/r/{sub}/wiki/pages.json?raw_json=1"), true).await?;
-			let pages = res.get("data").cloned().unwrap_or(Value::Array(Vec::new()));
-			Ok(json!({ "subreddit": sub, "pages": pages }))
-		}
+	let mut out = Map::new();
+	out.insert("subreddit".into(), json!(sub));
+	out.insert("page".into(), json!(page));
+	out.insert(key.into(), json!(content));
+	put(&mut out, "revision_date", num_of(d, "revision_date").map(Value::from));
+	Ok(Value::Object(out))
+}
+
+/// The paths of a wiki's pages. Anything but a list is an error: an empty
+/// list would read as "this wiki has no pages".
+fn project_wiki_pages(sub: &str, res: &Value) -> Result<Value, String> {
+	if let Some(reason) = str_of(res, "reason") {
+		return Err(format!("the wiki of r/{sub} is unavailable: {reason}"));
+	}
+	let pages = res.get("data").and_then(Value::as_array).ok_or_else(|| format!("r/{sub} returned no list of wiki pages"))?;
+	Ok(json!({ "subreddit": sub, "count": pages.len(), "pages": pages }))
+}
+
+#[cfg(test)]
+mod wiki_tests {
+	use super::*;
+
+	#[test]
+	fn graphql_wiki_pages_come_back_as_html() {
+		let res = json!({"kind": "wikipage", "data": {"content_html": "<div class=\"md wiki\"><p>hi</p></div>"}});
+		let out = project_wiki_page("buildapc", "index", &res).unwrap();
+		assert_eq!(out["content_html"], "<div class=\"md wiki\"><p>hi</p></div>");
+		assert!(out.get("content_md").is_none(), "no markdown was served, so none is claimed: {out}");
+		assert!(out.get("revision_date").is_none(), "absent, not null: {out}");
+	}
+
+	#[test]
+	fn json_wiki_pages_keep_their_markdown() {
+		let res = json!({"kind": "wikipage", "data": {"content_md": "# hi", "content_html": "<h1>hi</h1>", "revision_date": 1700000000}});
+		let out = project_wiki_page("rust", "faq", &res).unwrap();
+		assert_eq!(out["content_md"], "# hi");
+		assert_eq!(out["revision_date"], 1700000000);
+		assert!(out.get("content_html").is_none(), "one copy of the page is enough: {out}");
+	}
+
+	#[test]
+	fn missing_wiki_pages_are_errors() {
+		let err = project_wiki_page("rust", "nope", &json!({"reason": "PAGE_NOT_FOUND"})).unwrap_err();
+		assert!(err.contains("PAGE_NOT_FOUND") && err.contains("nope"), "{err}");
+		assert!(project_wiki_page("rust", "faq", &json!({"kind": "wikipage", "data": {}})).is_err());
+	}
+
+	#[test]
+	fn wiki_page_lists_are_never_silently_empty() {
+		let out = project_wiki_pages("buildapc", &json!({"kind": "wikipagelisting", "data": ["index", "faq"]})).unwrap();
+		assert_eq!(out["pages"], json!(["index", "faq"]));
+		assert_eq!(out["count"], 2);
+		let err = project_wiki_pages("x", &json!({"reason": "WIKI_DISABLED"})).unwrap_err();
+		assert!(err.contains("WIKI_DISABLED"), "{err}");
+		assert!(
+			project_wiki_pages("x", &json!({"kind": "wikipage", "data": {}})).is_err(),
+			"an answer without a list is not an empty wiki"
+		);
 	}
 }
 

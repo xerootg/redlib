@@ -6,15 +6,15 @@ use crate::reddit_health::{self, Outcome};
 use crate::server::RequestExt;
 use crate::subreddit::{can_access_quarantine, quarantine};
 use crate::utils::{
-	build_rss_comment_item, build_rss_item, clean_url, enable_rss, error, format_num, get_filters, nsfw_landing, param, parse_post, rewrite_emotes, rss_page_link, rss_response,
-	setting, sfw_only, template, time, val, Author, Awards, Comment, Flair, FlairPart, Post, Preferences,
+	body_html, build_rss_comment_item, build_rss_item, clean_url, enable_rss, error, format_num, get_filters, nsfw_landing, param, parse_post, rewrite_emotes, rss_page_link,
+	rss_response, setting, sfw_only, template, time, val, Author, Awards, Comment, Flair, FlairPart, Post, Preferences,
 };
 use askama::Template;
 use hyper::{Request, Response};
 use regex::Regex;
 use rss::ChannelBuilder;
 use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 // STRUCTS
 #[derive(Template)]
@@ -57,7 +57,7 @@ pub async fn item(req: Request<Body>) -> Result<Response<Body>, String> {
 		}
 	});
 
-	let _depth = param(&format!("?{params}"), "depth").unwrap_or_else(|| {
+	let depth = param(&format!("?{params}"), "depth").unwrap_or_else(|| {
 		let default_depth: u32 = setting(&req, "max_comment_thread_depth").parse().unwrap_or(0);
 		if default_depth < 1 {
 			String::new()
@@ -78,7 +78,7 @@ pub async fn item(req: Request<Body>) -> Result<Response<Body>, String> {
 
 	// Send a request to the url, receive JSON in response
 	let path: String = format!("{}.json?{}&raw_json=1", req.uri().path().trim_end_matches("/"), params);
-	let response = match backends::fetch(path, quarantined).await {
+	let mut response = match backends::fetch(path, quarantined).await {
 		Ok((response, backend)) => {
 			reddit_health::record(if backend == "scraped" { Outcome::Scraped } else { Outcome::Ok });
 			response
@@ -120,10 +120,16 @@ pub async fn item(req: Request<Body>) -> Result<Response<Body>, String> {
 	let form = url::form_urlencoded::parse(query_string.as_bytes()).collect::<HashMap<_, _>>();
 	let query = form.get("q").unwrap().clone().to_string();
 
-	let comments = match query.as_str() {
+	if let Some(listing) = response.get_mut(1) {
+		limit_depth(listing, depth.parse().unwrap_or(0));
+	}
+	let mut comments = match query.as_str() {
 		"" => parse_comments(&response[1], &post.permalink, &post.author.name, highlighted_comment, &get_filters(&req), &req),
 		_ => query_comments(&response[1], &post.permalink, &post.author.name, highlighted_comment, &get_filters(&req), &query, &req),
 	};
+	if post.author.advertiser {
+		mark_advertiser(&mut comments, &post.author.name);
+	}
 
 	let comment_missing = comment_missing(single_thread, &response[1], &query);
 
@@ -198,7 +204,7 @@ fn collect_rss_comments(listing: &serde_json::Value, link_title: &str, items: &m
 		}
 		let data = &comment["data"];
 		let created_ts = data["created_utc"].as_f64().unwrap_or_default().round() as u64;
-		let body = rewrite_emotes(&data["media_metadata"], val(comment, "body_html"));
+		let body = rewrite_emotes(&data["media_metadata"], body_html(comment, "body", "body_html"));
 		items.push((
 			created_ts,
 			build_rss_comment_item(&val(comment, "author"), link_title, &val(comment, "permalink"), &body, created_ts),
@@ -211,6 +217,33 @@ fn collect_rss_comments(listing: &serde_json::Value, link_title: &str, items: &m
 
 // COMMENTS
 
+/// Cuts the comment tree below `depth` levels (0 keeps all) and leaves the
+/// "continue this thread" stub Reddit's JSON API puts there for its own
+/// `depth` parameter, which links to the cut comment's thread. Not every
+/// backend honours that parameter.
+fn limit_depth(listing: &mut serde_json::Value, depth: usize) {
+	if depth == 0 {
+		return;
+	}
+	for data in listing
+		.pointer_mut("/data/children")
+		.and_then(serde_json::Value::as_array_mut)
+		.into_iter()
+		.flatten()
+		.filter_map(|comment| comment.get_mut("data"))
+	{
+		if !data["replies"]["data"]["children"].as_array().is_some_and(|replies| !replies.is_empty()) {
+			continue;
+		}
+		if depth > 1 {
+			limit_depth(&mut data["replies"], depth - 1);
+		} else {
+			let parent_id = format!("t1_{}", data["id"].as_str().unwrap_or_default());
+			data["replies"]["data"]["children"] = serde_json::json!([{ "kind": "more", "data": { "count": 0, "id": "_", "parent_id": parent_id, "children": [] } }]);
+		}
+	}
+}
+
 pub(crate) fn parse_comments(
 	json: &serde_json::Value,
 	post_link: &str,
@@ -218,6 +251,18 @@ pub(crate) fn parse_comments(
 	highlighted_comment: &str,
 	filters: &HashSet<String>,
 	req: &Request<Body>,
+) -> Vec<Comment> {
+	// Every comment carries the preferences: read them from the request once and share them
+	parse_comments_with(json, post_link, post_author, highlighted_comment, filters, &Arc::new(Preferences::new(req)))
+}
+
+fn parse_comments_with(
+	json: &serde_json::Value,
+	post_link: &str,
+	post_author: &str,
+	highlighted_comment: &str,
+	filters: &HashSet<String>,
+	prefs: &Arc<Preferences>,
 ) -> Vec<Comment> {
 	// Parse the comment JSON into a Vector of Comments
 	let comments = json["data"]["children"].as_array().map_or(Vec::new(), std::borrow::ToOwned::to_owned);
@@ -228,11 +273,11 @@ pub(crate) fn parse_comments(
 		.map(|comment| {
 			let data = &comment["data"];
 			let replies: Vec<Comment> = if data["replies"].is_object() {
-				parse_comments(&data["replies"], post_link, post_author, highlighted_comment, filters, req)
+				parse_comments_with(&data["replies"], post_link, post_author, highlighted_comment, filters, prefs)
 			} else {
 				Vec::new()
 			};
-			build_comment(&comment, data, replies, post_link, post_author, highlighted_comment, filters, req)
+			build_comment(&comment, data, replies, post_link, post_author, highlighted_comment, filters, prefs)
 		})
 		.collect()
 }
@@ -246,6 +291,18 @@ fn query_comments(
 	query: &str,
 	req: &Request<Body>,
 ) -> Vec<Comment> {
+	query_comments_with(json, post_link, post_author, highlighted_comment, filters, query, &Arc::new(Preferences::new(req)))
+}
+
+fn query_comments_with(
+	json: &serde_json::Value,
+	post_link: &str,
+	post_author: &str,
+	highlighted_comment: &str,
+	filters: &HashSet<String>,
+	query: &str,
+	prefs: &Arc<Preferences>,
+) -> Vec<Comment> {
 	let comments = json["data"]["children"].as_array().map_or(Vec::new(), std::borrow::ToOwned::to_owned);
 	let mut results = Vec::new();
 
@@ -254,10 +311,18 @@ fn query_comments(
 
 		// If this comment contains replies, handle those too
 		if data["replies"].is_object() {
-			results.append(&mut query_comments(&data["replies"], post_link, post_author, highlighted_comment, filters, query, req));
+			results.append(&mut query_comments_with(
+				&data["replies"],
+				post_link,
+				post_author,
+				highlighted_comment,
+				filters,
+				query,
+				prefs,
+			));
 		}
 
-		let c = build_comment(&comment, data, Vec::new(), post_link, post_author, highlighted_comment, filters, req);
+		let c = build_comment(&comment, data, Vec::new(), post_link, post_author, highlighted_comment, filters, prefs);
 		if c.body.to_lowercase().contains(&query.to_lowercase()) {
 			results.push(c);
 		}
@@ -284,7 +349,7 @@ fn build_comment(
 	post_author: &str,
 	highlighted_comment: &str,
 	filters: &HashSet<String>,
-	req: &Request<Body>,
+	prefs: &Arc<Preferences>,
 ) -> Comment {
 	let id = val(comment, "id");
 
@@ -294,7 +359,7 @@ fn build_comment(
 			get_setting("REDLIB_PUSHSHIFT_FRONTEND").unwrap_or_else(|| String::from(crate::config::DEFAULT_PUSHSHIFT_FRONTEND)),
 		)
 	} else {
-		rewrite_emotes(&data["media_metadata"], val(comment, "body_html"))
+		rewrite_emotes(&data["media_metadata"], body_html(comment, "body", "body_html"))
 	};
 	let kind = comment["kind"].as_str().unwrap_or_default().to_string();
 
@@ -312,13 +377,12 @@ fn build_comment(
 	// Note that in certain (seemingly random) cases, the count is simply wrong.
 	let more_count = data["count"].as_i64().unwrap_or_default();
 
-	// Scraped comments carry what loads them: the query string of a post
-	// link that loads just this placeholder.
-	let more_href = data["cursor"].as_str().filter(|cursor| !cursor.is_empty()).map_or(String::new(), |cursor| {
-		url::form_urlencoded::Serializer::new(String::new())
+	let more_load = data["cursor"].as_str().filter(|cursor| !cursor.is_empty()).map_or(String::new(), |cursor| {
+		let query = url::form_urlencoded::Serializer::new(String::new())
 			.append_pair("more_cursor", cursor)
 			.append_pair("more_query", data["more_query"].as_str().unwrap_or_default())
-			.finish()
+			.finish();
+		format!("{post_link}?{query}")
 	});
 
 	let awards: Awards = Awards::parse(&data["all_awardings"]);
@@ -327,6 +391,7 @@ fn build_comment(
 	let parent_info = parent_kind_and_id.split('_').collect::<Vec<&str>>();
 
 	let highlighted = id == highlighted_comment;
+	let more_href = more_href(post_link, parent_info[0], parent_info[1], highlighted_comment, &more_load);
 
 	let author = Author {
 		name: val(comment, "author"),
@@ -341,6 +406,7 @@ fn build_comment(
 			foreground_color: val(comment, "author_flair_text_color"),
 		},
 		distinguished: val(comment, "distinguished"),
+		advertiser: false,
 	};
 	let is_filtered = filters.contains(&["u_", author.name.as_str()].concat());
 
@@ -376,12 +442,81 @@ fn build_comment(
 		is_filtered,
 		more_count,
 		more_href,
-		prefs: Preferences::new(req),
+		more_load,
+		prefs: Arc::clone(prefs),
+	}
+}
+
+/// Audit finding 1, the part its first fix left: every comment read all the preferences
+/// from the request again, and kept a copy of them (subscriptions and filters included).
+#[cfg(test)]
+mod comment_prefs_tests {
+	use super::{parse_comments, Comment, Preferences};
+	use crate::body::Body;
+	use crate::server::COOKIE_HEADER_PARSES;
+	use hyper::Request;
+	use std::collections::HashSet;
+
+	fn prefs_of(comment: &Comment) -> &Preferences {
+		&comment.prefs
+	}
+
+	/// `count` top-level comments, the first with a reply, and the header parses building them took
+	fn comments_and_parses(count: usize) -> (Vec<Comment>, usize) {
+		let comment = |id: String| serde_json::json!({"kind": "t1", "data": {"id": id, "author": "a", "body": "hi", "body_html": "<p>hi</p>", "parent_id": "t3_x"}});
+		let mut children: Vec<serde_json::Value> = (0..count).map(|n| comment(format!("c{n}"))).collect();
+		children[0]["data"]["replies"] = serde_json::json!({"data": {"children": [comment("reply".to_string())]}});
+		let json = serde_json::json!({"data": {"children": children}});
+		let req = Request::builder()
+			.uri("/")
+			.header("Cookie", "hide_score=on; subscriptions=rust+linux")
+			.body(Body::empty())
+			.unwrap();
+
+		let before = COOKIE_HEADER_PARSES.get();
+		let comments = parse_comments(&json, "/r/x/comments/1/t/", "a", "", &HashSet::new(), &req);
+		(comments, COOKIE_HEADER_PARSES.get() - before)
+	}
+
+	#[test]
+	fn preferences_are_read_once_for_all_comments() {
+		let (few, parses_for_few) = comments_and_parses(2);
+		let (many, parses_for_many) = comments_and_parses(300);
+		assert_eq!((few.len(), many.len()), (2, 300));
+		assert_eq!(parses_for_few, parses_for_many);
+	}
+
+	#[test]
+	fn comments_share_one_copy_of_the_preferences() {
+		let (comments, _) = comments_and_parses(3);
+		assert_eq!(prefs_of(&comments[0]).hide_score, "on");
+		assert_eq!(prefs_of(&comments[0]).subscriptions, ["rust", "linux"]);
+		for other in [&comments[1], &comments[2], &comments[0].replies[0]] {
+			assert!(std::ptr::eq(prefs_of(&comments[0]), prefs_of(other)));
+		}
+	}
+}
+
+/// Where a "more" link leads without JavaScript: the parent comment's thread,
+/// which shows it with its replies, unless that is the page already open.
+fn more_href(post_link: &str, parent_kind: &str, parent_id: &str, highlighted_comment: &str, more_load: &str) -> String {
+	if parent_kind == "t1" && (parent_id != highlighted_comment || more_load.is_empty()) {
+		format!("{post_link}{parent_id}/#thread_nav")
+	} else {
+		more_load.to_string()
+	}
+}
+
+/// Ad posts' OPs are advertisers, so their replies get the badge too.
+pub(crate) fn mark_advertiser(comments: &mut [Comment], advertiser: &str) {
+	for comment in comments {
+		comment.author.advertiser = comment.author.name == advertiser;
+		mark_advertiser(&mut comment.replies, advertiser);
 	}
 }
 
 #[cfg(test)]
-mod tests {
+mod missing_comment_tests {
 	use super::*;
 
 	fn render(comment_missing: bool) -> String {
@@ -432,6 +567,53 @@ mod tests {
 		assert!(html.contains(r#"href="/r/test/comments/abc/a_post/""#));
 		assert!(!render(false).contains("removed, deleted, or"));
 	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn comment(id: &str, replies: Vec<serde_json::Value>) -> serde_json::Value {
+		serde_json::json!({ "kind": "t1", "data": { "id": id, "replies": listing(replies) } })
+	}
+
+	fn listing(children: Vec<serde_json::Value>) -> serde_json::Value {
+		serde_json::json!({ "kind": "Listing", "data": { "children": children } })
+	}
+
+	fn tree() -> serde_json::Value {
+		listing(vec![comment("a", vec![comment("b", vec![comment("c", vec![])])]), comment("d", vec![])])
+	}
+
+	#[test]
+	fn test_limit_depth() {
+		limit_depth(&mut serde_json::json!(""), 1);
+
+		let mut unlimited = tree();
+		limit_depth(&mut unlimited, 0);
+		assert_eq!(unlimited, tree());
+
+		let mut deep_enough = tree();
+		limit_depth(&mut deep_enough, 3);
+		assert_eq!(deep_enough, tree());
+
+		let mut top_level = tree();
+		limit_depth(&mut top_level, 1);
+		let a = &top_level["data"]["children"][0]["data"];
+		assert_eq!(
+			a["replies"]["data"]["children"],
+			serde_json::json!([{ "kind": "more", "data": { "count": 0, "id": "_", "parent_id": "t1_a", "children": [] } }])
+		);
+		// Comments without replies get no stub
+		assert_eq!(top_level["data"]["children"][1], comment("d", vec![]));
+
+		let mut two = tree();
+		limit_depth(&mut two, 2);
+		let b = &two["data"]["children"][0]["data"]["replies"]["data"]["children"][0];
+		assert_eq!(b["data"]["id"], "b");
+		assert_eq!(b["data"]["replies"]["data"]["children"][0]["kind"], "more");
+		assert_eq!(b["data"]["replies"]["data"]["children"][0]["data"]["parent_id"], "t1_b");
+	}
 
 	#[test]
 	fn test_gone_comment() {
@@ -440,5 +622,19 @@ mod tests {
 		assert_eq!(gone_comment("someone", "[ Removed by Reddit ]"), Some("removed"));
 		assert_eq!(gone_comment("someone", "[deleted]"), None);
 		assert_eq!(gone_comment("[deleted]", "hi"), None);
+	}
+
+	#[test]
+	fn test_more_href() {
+		let post = "/r/rust/comments/abc/x/";
+		let load = "/r/rust/comments/abc/x/?more_cursor=c&more_query=gql";
+		assert_eq!(more_href(post, "t1", "p1", "", load), "/r/rust/comments/abc/x/p1/#thread_nav");
+		assert_eq!(more_href(post, "t1", "p1", "", ""), "/r/rust/comments/abc/x/p1/#thread_nav");
+		assert_eq!(more_href(post, "t1", "p1", "other", load), "/r/rust/comments/abc/x/p1/#thread_nav");
+		// Linking to the open thread again would reload the same batch
+		assert_eq!(more_href(post, "t1", "p1", "p1", load), load);
+		assert_eq!(more_href(post, "t1", "p1", "p1", ""), "/r/rust/comments/abc/x/p1/#thread_nav");
+		assert_eq!(more_href(post, "t3", "abc", "", load), load);
+		assert_eq!(more_href(post, "t3", "abc", "", ""), "");
 	}
 }

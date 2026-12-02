@@ -7,7 +7,7 @@ pub static CONFIG: LazyLock<Config> = LazyLock::new(Config::load);
 
 /// This serves as the frontend for an archival API - on removed comments, this URL
 /// will be the base of a link, to display removed content (on another site).
-pub const DEFAULT_PUSHSHIFT_FRONTEND: &str = "undelete.pullpush.io";
+pub const DEFAULT_PUSHSHIFT_FRONTEND: &str = "ihsoyct.github.io";
 
 /// Stores the configuration parsed from the environment variables and the
 /// config file. `Config::Default()` contains None for each setting.
@@ -118,9 +118,6 @@ pub struct Config {
 	#[serde(rename = "REDLIB_SCRAPE_COMMENT_PREFETCH")]
 	pub(crate) scrape_comment_prefetch: Option<String>,
 
-	#[serde(rename = "REDLIB_GQL_FEED_REQUESTS")]
-	pub(crate) gql_feed_requests: Option<String>,
-
 	#[serde(rename = "REDLIB_FULL_URL")]
 	pub(crate) full_url: Option<String>,
 
@@ -140,6 +137,18 @@ pub struct Config {
 	#[serde(rename = "REDLIB_DEFAULT_MAX_COMMENT_THREAD_DEPTH")]
 	pub(crate) default_max_comment_thread_depth: Option<String>,
 
+	#[serde(rename = "REDLIB_DEFAULT_MORE_REPLIES_NEW_PAGE")]
+	pub(crate) default_more_replies_new_page: Option<String>,
+
+	#[serde(rename = "REDLIB_DEFAULT_LIGHT_THEME")]
+	pub(crate) default_light_theme: Option<String>,
+
+	#[serde(rename = "REDLIB_DEFAULT_DARK_THEME")]
+	pub(crate) default_dark_theme: Option<String>,
+
+	#[serde(rename = "REDLIB_DEFAULT_SHARE_LINK")]
+	pub(crate) default_share_link: Option<String>,
+
 	/// A logged-in Reddit web session, sent as the `Cookie` header on requests
 	/// Reddit refuses to serve to logged-out clients.
 	///
@@ -156,6 +165,12 @@ pub struct Config {
 	#[serde(skip_serializing)]
 	pub(crate) reddit_cookie_file: Option<String>,
 
+	#[serde(rename = "REDLIB_STALE_CACHE_MB")]
+	pub(crate) stale_cache_mb: Option<String>,
+
+	#[serde(rename = "REDLIB_STALE_CACHE_MAX_AGE")]
+	pub(crate) stale_cache_max_age: Option<String>,
+
 	/// Listener settings; `main` reads them, `/info` doesn't show them.
 	#[serde(rename = "REDLIB_LISTEN_PORT")]
 	#[serde(skip_serializing)]
@@ -168,6 +183,10 @@ pub struct Config {
 	#[serde(rename = "REDLIB_HSTS")]
 	#[serde(skip_serializing)]
 	pub(crate) hsts: Option<String>,
+
+	#[serde(rename = "REDLIB_CACERT")]
+	#[serde(skip_serializing)]
+	pub(crate) cacert: Option<String>,
 
 	#[serde(rename = "REDLIB_IPV4_ONLY")]
 	#[serde(skip_serializing)]
@@ -274,6 +293,15 @@ pub struct Config {
 	#[serde(skip_serializing)]
 	pub(crate) mcp_token: Option<String>,
 
+	/// Bearer token the OIDC gate accepts for GET and HEAD requests, except on
+	/// `/settings`, `/mcp` and `/oidc` and everything under them, for
+	/// in-cluster services that only read pages.
+	/// Unset means no token is accepted at all. A credential, so it is never
+	/// serialized.
+	#[serde(rename = "REDLIB_READ_TOKEN")]
+	#[serde(skip_serializing)]
+	pub(crate) read_token: Option<String>,
+
 	// --- MCP server -------------------------------------------------------
 	/// Master switch for the Model Context Protocol endpoint at `/mcp`.
 	#[serde(rename = "REDLIB_MCP_ENABLED")]
@@ -283,15 +311,6 @@ pub struct Config {
 	/// The instance's own origin is always allowed.
 	#[serde(rename = "REDLIB_MCP_ALLOWED_ORIGINS")]
 	pub(crate) mcp_allowed_origins: Option<String>,
-
-	/// Bearer token the OIDC gate accepts for GET and HEAD requests, except on
-	/// `/settings`, `/mcp` and `/oidc` and everything under them, for
-	/// in-cluster services that only read pages.
-	/// Unset means no token is accepted at all. A credential, so it is never
-	/// serialized.
-	#[serde(rename = "REDLIB_READ_TOKEN")]
-	#[serde(skip_serializing)]
-	pub(crate) read_token: Option<String>,
 }
 
 impl Config {
@@ -331,7 +350,11 @@ impl Config {
 			// Return the first non-`None` value
 			// If all are `None`, return `None`
 			let legacy = || has_legacy_name(key).then(|| var(key.replace("REDLIB_", "LIBREDDIT_")).ok()).flatten();
-			var(key).ok().or_else(legacy).or_else(|| get_setting_from_config(key, &config))
+			var(key)
+				.ok()
+				.or_else(legacy)
+				.or_else(|| get_setting_from_config(key, &config))
+				.map(|value| normalize_case(key, value))
 		};
 		Self {
 			sfw_only: parse("REDLIB_SFW_ONLY"),
@@ -361,7 +384,6 @@ impl Config {
 			enable_scrape_fallback: parse("REDLIB_ENABLE_SCRAPE_FALLBACK"),
 			enable_gql: parse("REDLIB_ENABLE_GQL"),
 			scrape_comment_prefetch: parse("REDLIB_SCRAPE_COMMENT_PREFETCH"),
-			gql_feed_requests: parse("REDLIB_GQL_FEED_REQUESTS"),
 			full_url: parse("REDLIB_FULL_URL"),
 			default_remove_default_feeds: parse("REDLIB_DEFAULT_REMOVE_DEFAULT_FEEDS"),
 			source_url: parse("REDLIB_SOURCE_URL"),
@@ -369,11 +391,18 @@ impl Config {
 			default_clean_urls: parse("REDLIB_DEFAULT_CLEAN_URLS"),
 			default_posts_per_page: parse("REDLIB_DEFAULT_POSTS_PER_PAGE"),
 			default_max_comment_thread_depth: parse("REDLIB_DEFAULT_MAX_COMMENT_THREAD_DEPTH"),
+			default_more_replies_new_page: parse("REDLIB_DEFAULT_MORE_REPLIES_NEW_PAGE"),
+			default_light_theme: parse("REDLIB_DEFAULT_LIGHT_THEME"),
+			default_dark_theme: parse("REDLIB_DEFAULT_DARK_THEME"),
+			default_share_link: parse("REDLIB_DEFAULT_SHARE_LINK"),
 			reddit_cookie: parse("REDLIB_REDDIT_COOKIE"),
 			reddit_cookie_file: parse("REDLIB_REDDIT_COOKIE_FILE"),
+			stale_cache_mb: parse("REDLIB_STALE_CACHE_MB"),
+			stale_cache_max_age: parse("REDLIB_STALE_CACHE_MAX_AGE"),
 			port: parse("REDLIB_LISTEN_PORT"),
 			address: parse("REDLIB_LISTEN_ADDRESS"),
 			hsts: parse("REDLIB_HSTS"),
+			cacert: parse("REDLIB_CACERT"),
 			ipv4_only: parse("REDLIB_IPV4_ONLY"),
 			ipv6_only: parse("REDLIB_IPV6_ONLY"),
 			endpoints: parse("REDLIB_ENDPOINTS"),
@@ -398,10 +427,28 @@ impl Config {
 			auth_bypass_cidrs: parse("REDLIB_AUTH_BYPASS_CIDRS"),
 			trusted_proxies: parse("REDLIB_TRUSTED_PROXIES"),
 			mcp_token: parse("REDLIB_MCP_TOKEN"),
+			read_token: parse("REDLIB_READ_TOKEN"),
 			mcp_enabled: parse("REDLIB_MCP_ENABLED"),
 			mcp_allowed_origins: parse("REDLIB_MCP_ALLOWED_ORIGINS"),
-			read_token: parse("REDLIB_READ_TOKEN"),
 		}
+	}
+}
+
+/// Switches, choices and backend lists are compared in lowercase and geo
+/// filters in uppercase, so `ON` or `Card` would otherwise silently fall back.
+/// So is the Pushshift frontend's host. Free text, names, URLs and sessions
+/// stay as written.
+fn normalize_case(key: &str, value: String) -> String {
+	match key {
+		"REDLIB_DEFAULT_GEO_FILTER" => value.to_ascii_uppercase(),
+		"REDLIB_DEFAULT_SUBSCRIPTIONS" | "REDLIB_DEFAULT_FILTERS" | "REDLIB_DEFAULT_SHARE_LINK" => value,
+		"REDLIB_PUSHSHIFT_FRONTEND" => match value.split_once('/') {
+			Some((host, path)) => format!("{}/{path}", host.to_ascii_lowercase()),
+			None => value.to_ascii_lowercase(),
+		},
+		"REDLIB_SFW_ONLY" | "REDLIB_ROBOTS_DISABLE_INDEXING" | "REDLIB_IPV4_ONLY" | "REDLIB_IPV6_ONLY" | "REDLIB_HSTS" => value.to_ascii_lowercase(),
+		_ if key.starts_with("REDLIB_DEFAULT_") || key.starts_with("REDLIB_ENABLE_") || key.starts_with("REDLIB_ENDPOINTS") => value.to_ascii_lowercase(),
+		_ => value,
 	}
 }
 
@@ -434,7 +481,6 @@ fn get_setting_from_config(name: &str, config: &Config) -> Option<String> {
 		"REDLIB_ENABLE_SCRAPE_FALLBACK" => config.enable_scrape_fallback.clone(),
 		"REDLIB_ENABLE_GQL" => config.enable_gql.clone(),
 		"REDLIB_SCRAPE_COMMENT_PREFETCH" => config.scrape_comment_prefetch.clone(),
-		"REDLIB_GQL_FEED_REQUESTS" => config.gql_feed_requests.clone(),
 		"REDLIB_FULL_URL" => config.full_url.clone(),
 		"REDLIB_DEFAULT_REMOVE_DEFAULT_FEEDS" => config.default_remove_default_feeds.clone(),
 		"REDLIB_SOURCE_URL" => config.source_url.clone(),
@@ -442,11 +488,18 @@ fn get_setting_from_config(name: &str, config: &Config) -> Option<String> {
 		"REDLIB_DEFAULT_CLEAN_URLS" => config.default_clean_urls.clone(),
 		"REDLIB_DEFAULT_POSTS_PER_PAGE" => config.default_posts_per_page.clone(),
 		"REDLIB_DEFAULT_MAX_COMMENT_THREAD_DEPTH" => config.default_max_comment_thread_depth.clone(),
+		"REDLIB_DEFAULT_MORE_REPLIES_NEW_PAGE" => config.default_more_replies_new_page.clone(),
+		"REDLIB_DEFAULT_LIGHT_THEME" => config.default_light_theme.clone(),
+		"REDLIB_DEFAULT_DARK_THEME" => config.default_dark_theme.clone(),
+		"REDLIB_DEFAULT_SHARE_LINK" => config.default_share_link.clone(),
 		"REDLIB_REDDIT_COOKIE" => config.reddit_cookie.clone(),
 		"REDLIB_REDDIT_COOKIE_FILE" => config.reddit_cookie_file.clone(),
+		"REDLIB_STALE_CACHE_MB" => config.stale_cache_mb.clone(),
+		"REDLIB_STALE_CACHE_MAX_AGE" => config.stale_cache_max_age.clone(),
 		"REDLIB_LISTEN_PORT" => config.port.clone(),
 		"REDLIB_LISTEN_ADDRESS" => config.address.clone(),
 		"REDLIB_HSTS" => config.hsts.clone(),
+		"REDLIB_CACERT" => config.cacert.clone(),
 		"REDLIB_IPV4_ONLY" => config.ipv4_only.clone(),
 		"REDLIB_IPV6_ONLY" => config.ipv6_only.clone(),
 		"REDLIB_ENDPOINTS" => config.endpoints.clone(),
@@ -471,9 +524,9 @@ fn get_setting_from_config(name: &str, config: &Config) -> Option<String> {
 		"REDLIB_AUTH_BYPASS_CIDRS" => config.auth_bypass_cidrs.clone(),
 		"REDLIB_TRUSTED_PROXIES" => config.trusted_proxies.clone(),
 		"REDLIB_MCP_TOKEN" => config.mcp_token.clone(),
+		"REDLIB_READ_TOKEN" => config.read_token.clone(),
 		"REDLIB_MCP_ENABLED" => config.mcp_enabled.clone(),
 		"REDLIB_MCP_ALLOWED_ORIGINS" => config.mcp_allowed_origins.clone(),
-		"REDLIB_READ_TOKEN" => config.read_token.clone(),
 		_ => None,
 	}
 }
@@ -654,6 +707,35 @@ mod tests {
 	}
 
 	#[test]
+	#[sealed_test(env = [
+		("REDLIB_ENABLE_RSS", "ON"),
+		("REDLIB_DEFAULT_LAYOUT", "Card"),
+		("REDLIB_ENDPOINTS_LISTING", "Gql,JSON"),
+		("REDLIB_DEFAULT_GEO_FILTER", "global"),
+		("REDLIB_BANNER", "Hello World"),
+		("REDLIB_DEFAULT_SUBSCRIPTIONS", "Rust+Linux"),
+		("REDLIB_FULL_URL", "https://Example.com/Redlib"),
+		("REDLIB_PUSHSHIFT_FRONTEND", "Undelete.Example.com/Reddit"),
+		("REDLIB_DEFAULT_SHARE_LINK", "https://Example.org/Redlib"),
+	])]
+	fn test_options_in_any_case() {
+		write("redlib.toml", "REDLIB_SFW_ONLY = \"Off\"\nREDLIB_ROBOTS_DISABLE_INDEXING = \"On\"").unwrap();
+		assert!(crate::utils::enable_rss());
+		assert!(crate::utils::disable_indexing());
+		assert_eq!(get_setting("REDLIB_SFW_ONLY"), Some("off".into()));
+		assert_eq!(get_setting("REDLIB_DEFAULT_LAYOUT"), Some("card".into()));
+		assert_eq!(get_setting("REDLIB_ENDPOINTS_LISTING"), Some("gql,json".into()));
+		assert_eq!(get_setting("REDLIB_DEFAULT_GEO_FILTER"), Some("GLOBAL".into()));
+		// free text, names and URLs stay as written
+		assert_eq!(get_setting("REDLIB_BANNER"), Some("Hello World".into()));
+		assert_eq!(get_setting("REDLIB_DEFAULT_SUBSCRIPTIONS"), Some("Rust+Linux".into()));
+		assert_eq!(get_setting("REDLIB_FULL_URL"), Some("https://Example.com/Redlib".into()));
+		assert_eq!(get_setting("REDLIB_DEFAULT_SHARE_LINK"), Some("https://Example.org/Redlib".into()));
+		// only the host of the Pushshift frontend, its path may care
+		assert_eq!(get_setting("REDLIB_PUSHSHIFT_FRONTEND"), Some("undelete.example.com/Reddit".into()));
+	}
+
+	#[test]
 	#[sealed_test]
 	fn test_config() {
 		let config_to_write = r#"REDLIB_DEFAULT_COMMENT_SORT = "best""#;
@@ -738,18 +820,6 @@ mod tests {
 	#[sealed_test(env = [("REDLIB_SOURCE_URL", "https://example.com")])]
 	fn test_source_url() {
 		assert_eq!(get_setting("REDLIB_SOURCE_URL"), Some("https://example.com".into()));
-	}
-
-	#[test]
-	#[sealed_test(env = [("REDLIB_GQL_FEED_REQUESTS", "3")])]
-	fn test_gql_feed_requests() {
-		assert_eq!(crate::utils::gql_feed_requests(), 3);
-	}
-
-	#[test]
-	#[sealed_test(env = [("REDLIB_GQL_FEED_REQUESTS", "0")])]
-	fn test_gql_feed_requests_falls_back_to_the_default() {
-		assert_eq!(crate::utils::gql_feed_requests(), 2);
 	}
 
 	#[test]

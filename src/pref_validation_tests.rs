@@ -29,25 +29,25 @@ fn get(uri: &str) -> Request<Body> {
 	Request::builder().uri(uri).body(Body::empty()).unwrap()
 }
 
-/// A same-origin POST: /settings/update and /settings/restore only apply
-/// changes for these (a GET just shows a confirmation page), so the cookie
-/// validation must be exercised through them.
-fn same_origin_post(uri: &str) -> Request<Body> {
-	Request::builder()
-		.method("POST")
-		.uri(uri)
-		.header("sec-fetch-site", "same-origin")
-		.body(Body::empty())
-		.unwrap()
-}
-
 #[test]
 fn update_does_not_inject_cookie_attributes() {
-	for name in ["theme", "layout", "post_sort", "front_page", "posts_per_page", "wide", "geo_filter"] {
-		let response = crate::client::block_on_shared(settings::update(same_origin_post(&format!("/settings/update?{name}={THEME_INJECTION}")))).unwrap();
+	for name in [
+		"theme",
+		"layout",
+		"post_sort",
+		"front_page",
+		"posts_per_page",
+		"wide",
+		"geo_filter",
+		"more_replies_new_page",
+		"light_theme",
+		"dark_theme",
+		"share_link",
+	] {
+		let response = crate::client::block_on_shared(settings::update(get(&format!("/settings/update?{name}={THEME_INJECTION}")))).unwrap();
 		assert_no_injection(&response);
 	}
-	let response = crate::client::block_on_shared(settings::update(same_origin_post(
+	let response = crate::client::block_on_shared(settings::update(get(
 		"/settings/update?subscriptions=rust%2Bx%3BDomain%3Dthemissing.xyz&filters=a%3BDomain%3Dthemissing.xyz",
 	)))
 	.unwrap();
@@ -56,7 +56,7 @@ fn update_does_not_inject_cookie_attributes() {
 
 #[test]
 fn restore_does_not_inject_cookie_attributes() {
-	let response = crate::client::block_on_shared(settings::restore(same_origin_post(&format!(
+	let response = crate::client::block_on_shared(settings::restore(get(&format!(
 		"/settings/restore?theme={THEME_INJECTION}&subscriptions=rust%2Bx%3BDomain%3Dthemissing.xyz&filters=a%3BDomain%3Dthemissing.xyz"
 	))))
 	.unwrap();
@@ -76,10 +76,36 @@ fn settings_form_does_not_inject_cookie_attributes() {
 	assert!(set_cookie_headers(&response).iter().any(|h| h.starts_with("layout=card;")));
 }
 
+/// `share_link` is free text (an address), so it has no list of options: it must be an
+/// http(s) address made of characters a cookie value may hold.
+#[test]
+fn share_link_does_not_inject_cookie_attributes() {
+	for hostile in [
+		"https%3A%2F%2Fr.example%2Fa%3BDomain%3Dthemissing.xyz",
+		"r.example%2F%3BDomain%3Dthemissing.xyz",
+		"https%3A%2F%2Fr.example%2F%3B%20Domain%3Dthemissing.xyz",
+		"javascript%3Aalert(1)%2F%2Fthemissing.xyz",
+	] {
+		let response = crate::client::block_on_shared(settings::update(get(&format!("/settings/update?share_link={hostile}")))).unwrap();
+		assert_no_injection(&response);
+		let request = Request::builder()
+			.method("POST")
+			.uri("/settings")
+			.body(Body::from(format!("share_link={hostile}")))
+			.unwrap();
+		assert_no_injection(&crate::client::block_on_shared(settings::set(request)).unwrap());
+	}
+	for (sent, stored) in [("https%3A%2F%2Fr.example", "share_link=https://r.example;"), ("r.example", "share_link=r.example;")] {
+		let response = crate::client::block_on_shared(settings::update(get(&format!("/settings/update?share_link={sent}")))).unwrap();
+		let headers = set_cookie_headers(&response);
+		assert!(headers.iter().any(|h| h.starts_with(stored)), "missing {stored} in {headers:?}");
+	}
+}
+
 #[test]
 fn update_still_sets_valid_values() {
-	let response = crate::client::block_on_shared(settings::update(same_origin_post(
-		"/settings/update?theme=dark&layout=compact&front_page=rust%2Blinux&post_sort=top&posts_per_page=50&wide=on&geo_filter=DE&subscriptions=rust%2Blinux",
+	let response = crate::client::block_on_shared(settings::update(get(
+		"/settings/update?theme=dark&layout=compact&front_page=rust%2Blinux&post_sort=top&posts_per_page=50&wide=on&geo_filter=DE&subscriptions=rust%2Blinux&more_replies_new_page=on&light_theme=gruvboxlight&dark_theme=nord",
 	)))
 	.unwrap();
 	let headers = set_cookie_headers(&response);
@@ -92,6 +118,9 @@ fn update_still_sets_valid_values() {
 		"wide=on;",
 		"geo_filter=DE;",
 		"subscriptions=rust+linux;",
+		"more_replies_new_page=on;",
+		"light_theme=gruvboxlight;",
+		"dark_theme=nord;",
 	] {
 		assert!(headers.iter().any(|h| h.starts_with(expected)), "missing {expected} in {headers:?}");
 	}
@@ -163,7 +192,7 @@ fn sort_and_numeric_cookies_cannot_inject_into_the_api_request() {
 #[test]
 fn valid_cookies_are_unchanged() {
 	let req = request_with_cookies(
-		"theme=dracula; front_page=popular; layout=clean; wide=on; post_sort=new; comment_sort=old; video_quality=medium; geo_filter=US; posts_per_page=100; max_comment_thread_depth=3; subscriptions=rust+u_some-user; filters=a_b",
+		"theme=dracula; front_page=popular; layout=clean; wide=on; post_sort=new; comment_sort=old; video_quality=medium; geo_filter=US; posts_per_page=100; max_comment_thread_depth=3; subscriptions=rust+u_some-user; filters=a_b; more_replies_new_page=on; light_theme=gruvboxlight; dark_theme=nord",
 	);
 	let prefs = Preferences::new(&req);
 	assert_eq!(prefs.theme, "dracula");
@@ -178,6 +207,9 @@ fn valid_cookies_are_unchanged() {
 	assert_eq!(prefs.max_comment_thread_depth, "3");
 	assert_eq!(prefs.subscriptions, vec!["rust".to_string(), "u_some-user".to_string()]);
 	assert_eq!(prefs.filters, vec!["a_b".to_string()]);
+	assert_eq!(prefs.more_replies_new_page, "on");
+	assert_eq!(prefs.light_theme, "gruvboxlight");
+	assert_eq!(prefs.dark_theme, "nord");
 	assert_eq!(prefs.theme, setting(&req, "theme"));
 }
 
@@ -188,4 +220,10 @@ fn theme_cookie_must_name_an_installed_theme() {
 		assert_eq!(setting(&req, "theme"), "", "{hostile}");
 	}
 	assert_eq!(setting(&request_with_cookies("theme=system"), "theme"), "system");
+	// The themes System switches between are installed themes too, and never System itself
+	for name in ["light_theme", "dark_theme"] {
+		for hostile in ["x;Domain=themissing.xyz", "../x", "system"] {
+			assert_eq!(setting(&request_with_cookies(&format!("{name}={hostile}")), name), "", "{name}={hostile}");
+		}
+	}
 }

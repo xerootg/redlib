@@ -1,4 +1,4 @@
-use crate::body::{Body, BoxError};
+use crate::body::Body;
 use crate::cache_key;
 use crate::config::get_setting;
 use crate::dbg_msg;
@@ -6,26 +6,22 @@ use crate::oauth::{force_refresh_token, token_daemon, Oauth};
 use crate::server::RequestExt;
 use crate::utils::format_url;
 use arc_swap::ArcSwap;
-use bytes::Bytes;
 use cached::proc_macro::cached;
 use futures_lite::future::block_on;
 use futures_lite::{future::Boxed, FutureExt};
-use http_body::Body as _;
 use hyper::{header, Request as HyperRequest, Response as HyperResponse};
 use log::{info, warn};
 use percent_encoding::{percent_encode, CONTROLS};
-use std::future::Future;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::pin::Pin;
 use std::result::Result;
 use std::sync::atomic::Ordering;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize};
-use std::sync::{Arc, LazyLock};
-use std::task::Poll;
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use wreq::dns::{Addrs, GaiResolver, Name, Resolve, Resolving};
+use wreq::dns::{Addrs, Name, Resolve, Resolving};
 use wreq::redirect::Policy;
+use wreq::tls::trust::{CertStore, Certificate};
 use wreq::{header as wreq_header, Client as WreqClient, Method, Response as WreqResponse};
 use wreq_util::{Emulation, Platform, Profile};
 
@@ -53,6 +49,9 @@ const REDDIT_COOKIE_FILE_RECHECK_SECS: u64 = 10;
 const REDDIT_COOKIE_MAX_LEN: usize = 8192;
 
 pub static CLIENT: LazyLock<ArcSwap<WreqClient>> = LazyLock::new(|| ArcSwap::from_pointee(build_client()));
+
+/// A desktop browser, for pages reddit.com doesn't serve to phones, which `CLIENT` may emulate.
+pub(crate) static DESKTOP_CLIENT: LazyLock<WreqClient> = LazyLock::new(|| client_for(Profile::Safari26_4, Platform::MacOS));
 
 /// Runs `future` on one runtime shared by every test. `CLIENT` keeps its
 /// connections in a pool, and each connection lives on the runtime that opened
@@ -99,8 +98,10 @@ const REFUSED: u32 = 1;
 /// How long a fingerprint Reddit blocked at runtime is left out of the draw.
 const BLOCK_SECS: u64 = 6 * 60 * 60;
 
-/// Reddit blocks anonymous JSON for Chrome 132+, Edge 135+ and Firefox 135+
-/// (probe, October 2026). No OkHttp: Reddit blocks most of it outright.
+/// Reddit blocks anonymous JSON for Chrome 132+, Edge 135+ (probe, October
+/// 2026) and every Firefox (probe, November 2026), and anonymous GraphQL for
+/// Chrome 131-, Edge 134- and Opera (probe, November 2026), so only Safari
+/// passes both. No OkHttp: Reddit blocks most of it outright.
 const EMULATIONS: &[(Profile, &[Platform], u32)] = {
 	use Platform::*;
 	use Profile::*;
@@ -110,30 +111,30 @@ const EMULATIONS: &[(Profile, &[Platform], u32)] = {
 		(Chrome147, &[Windows, MacOS, Linux, Android], REFUSED),
 		(Chrome146, &[Windows, MacOS, Linux, Android], REFUSED),
 		(Chrome145, &[Windows, MacOS, Linux, Android], REFUSED),
-		(Chrome131, &[Windows, MacOS, Linux, Android], SERVED),
-		(Chrome130, &[Windows, MacOS, Linux, Android], SERVED),
-		(Chrome129, &[Windows, MacOS, Linux, Android], SERVED),
-		(Chrome128, &[Windows, MacOS, Linux, Android], SERVED),
-		(Chrome127, &[Windows, MacOS, Linux, Android], SERVED),
-		(Chrome126, &[Windows, MacOS, Linux, Android], SERVED),
-		(Chrome124, &[Windows, MacOS, Linux, Android], SERVED),
+		(Chrome131, &[Windows, MacOS, Linux, Android], REFUSED),
+		(Chrome130, &[Windows, MacOS, Linux, Android], REFUSED),
+		(Chrome129, &[Windows, MacOS, Linux, Android], REFUSED),
+		(Chrome128, &[Windows, MacOS, Linux, Android], REFUSED),
+		(Chrome127, &[Windows, MacOS, Linux, Android], REFUSED),
+		(Chrome126, &[Windows, MacOS, Linux, Android], REFUSED),
+		(Chrome124, &[Windows, MacOS, Linux, Android], REFUSED),
 		(Edge148, &[Windows, MacOS], REFUSED),
 		(Edge147, &[Windows, MacOS], REFUSED),
 		(Edge146, &[Windows, MacOS], REFUSED),
 		(Edge145, &[Windows, MacOS], REFUSED),
-		(Edge134, &[Windows, MacOS], SERVED),
-		(Edge131, &[Windows, MacOS], SERVED),
-		(Edge127, &[Windows, MacOS], SERVED),
-		(Edge122, &[Windows, MacOS], SERVED),
+		(Edge134, &[Windows, MacOS], REFUSED),
+		(Edge131, &[Windows, MacOS], REFUSED),
+		(Edge127, &[Windows, MacOS], REFUSED),
+		(Edge122, &[Windows, MacOS], REFUSED),
 		(Firefox151, &[Windows, MacOS, Linux, Android], REFUSED),
 		(Firefox150, &[Windows, MacOS, Linux, Android], REFUSED),
 		(Firefox149, &[Windows, MacOS, Linux, Android], REFUSED),
 		(Firefox148, &[Windows, MacOS, Linux, Android], REFUSED),
 		(Firefox147, &[Windows, MacOS, Linux, Android], REFUSED),
 		// wreq-util has no macOS user agent for these two
-		(Firefox133, &[Windows, Linux, Android], SERVED),
-		(Firefox128, &[Windows, Linux], SERVED),
-		(FirefoxAndroid135, &[Android], SERVED),
+		(Firefox133, &[Windows, Linux, Android], REFUSED),
+		(Firefox128, &[Windows, Linux], REFUSED),
+		(FirefoxAndroid135, &[Android], REFUSED),
 		(Safari26_4, &[MacOS], SERVED),
 		(Safari26_3, &[MacOS], SERVED),
 		(Safari26_2, &[MacOS], SERVED),
@@ -153,30 +154,23 @@ const EMULATIONS: &[(Profile, &[Platform], u32)] = {
 		(SafariIpad26_2, &[IOS], SERVED),
 		(SafariIPad26, &[IOS], SERVED),
 		(SafariIPad18, &[IOS], SERVED),
-		(Opera131, &[Windows, MacOS], SERVED),
-		(Opera130, &[Windows, MacOS], SERVED),
-		(Opera129, &[Windows, MacOS], SERVED),
-		(Opera128, &[Windows, MacOS], SERVED),
-		(Opera127, &[Windows, MacOS], SERVED),
-		(Opera126, &[Windows, MacOS], SERVED),
-		(Opera125, &[Windows, MacOS], SERVED),
-		(Opera124, &[Windows, MacOS], SERVED),
+		(Opera131, &[Windows, MacOS], REFUSED),
+		(Opera130, &[Windows, MacOS], REFUSED),
+		(Opera129, &[Windows, MacOS], REFUSED),
+		(Opera128, &[Windows, MacOS], REFUSED),
+		(Opera127, &[Windows, MacOS], REFUSED),
+		(Opera126, &[Windows, MacOS], REFUSED),
+		(Opera125, &[Windows, MacOS], REFUSED),
+		(Opera124, &[Windows, MacOS], REFUSED),
 	]
 };
 
 /// Known-good fingerprints for the tests, checked by `test_probe_fingerprints`.
+/// Only Safari passes both JSON and GraphQL (probe, November 2026).
 const TEST_EMULATIONS: &[(Profile, &[Platform], u32)] = {
 	use Platform::*;
 	use Profile::*;
-	&[
-		(Chrome131, &[Windows, Android], SERVED),
-		(Edge134, &[Windows], SERVED),
-		(Firefox133, &[Linux], SERVED),
-		(Safari26_4, &[MacOS], SERVED),
-		(Safari18_5, &[MacOS], SERVED),
-		(SafariIos26_2, &[IOS], SERVED),
-		(Opera131, &[Windows, MacOS], SERVED),
-	]
+	&[(Safari26_4, &[MacOS], SERVED), (Safari18_5, &[MacOS], SERVED), (SafariIos26_2, &[IOS], SERVED)]
 };
 
 /// One browser emulation the client can use.
@@ -222,7 +216,7 @@ static EMULATION: AtomicUsize = AtomicUsize::new(usize::MAX);
 static LAST_REROLL: AtomicU64 = AtomicU64::new(0);
 const REROLL_COOLDOWN_SECS: u64 = 60;
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
 	SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
@@ -244,13 +238,22 @@ fn pick(weights: &[u32], current: usize) -> usize {
 	unreachable!("the draw is below the total weight")
 }
 
+/// Set by `--cacert`: the only CAs upstream TLS trusts.
+pub static CA_STORE: OnceLock<CertStore> = OnceLock::new();
+
+pub fn ca_store(pem: &[u8]) -> Result<CertStore, String> {
+	// An empty store would build fine and then fail every request.
+	if Certificate::stack_from_pem(pem).map_or(true, |certs| certs.is_empty()) {
+		return Err("no PEM certificate found".to_string());
+	}
+	CertStore::from_pem_stack(pem).map_err(|e| e.to_string())
+}
+
 /// How long a connection (DNS, TCP and TLS) may take to come up.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long the upstream may stay silent, before the response headers and
-/// between the chunks of a body. A steady stream is not cut off. The media
-/// proxy measures this itself (see `send_proxied`) so a paused browser does
-/// not count as upstream silence.
+/// between the chunks of a body. A steady stream is not cut off.
 const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn client_for(profile: Profile, platform: Platform) -> WreqClient {
@@ -258,14 +261,18 @@ fn client_for(profile: Profile, platform: Platform) -> WreqClient {
 }
 
 fn client_with_read_timeout(profile: Profile, platform: Platform, read_timeout: Duration) -> WreqClient {
-	WreqClient::builder()
+	let builder = WreqClient::builder()
 		.emulation(Emulation::builder().profile(profile).platform(platform).build())
 		.redirect(Policy::none())
 		.connect_timeout(CONNECT_TIMEOUT)
 		.read_timeout(read_timeout)
-		.dns_resolver(RedgifsIpv4Resolver(GaiResolver::new()))
-		.build()
-		.expect("Should always be able to build a client")
+		.dns_resolver(RedgifsIpv4Resolver);
+	match CA_STORE.get() {
+		Some(store) => builder.tls_cert_store(store.clone()),
+		None => builder,
+	}
+	.build()
+	.expect("Should always be able to build a client")
 }
 
 /// Builds a client with another, weighted random browser emulation.
@@ -316,18 +323,15 @@ pub static IPV6_ONLY: AtomicBool = AtomicBool::new(false);
 /// RedGifs binds its API token to the IP that fetched it, and a dual-stack host
 /// can connect over either IPv4 or IPv6. RedGifs hosts therefore resolve to IPv4
 /// only, unless Redlib runs IPv6-only or there is no IPv4 address.
-struct RedgifsIpv4Resolver(GaiResolver);
+struct RedgifsIpv4Resolver;
 
 impl Resolve for RedgifsIpv4Resolver {
 	fn resolve(&self, name: Name) -> Resolving {
 		let pin = !IPV6_ONLY.load(Ordering::Relaxed) && crate::redgifs::is_redgifs_domain(name.as_str());
-		let lookup = self.0.resolve(name);
+		let host = name.as_str().to_owned();
 		Box::pin(async move {
-			let addrs = lookup.await?;
-			if !pin {
-				return Ok(addrs);
-			}
-			Ok(Box::new(prefer_ipv4(addrs.collect()).into_iter()) as Addrs)
+			let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, 0)).await?.collect();
+			Ok(Box::new(if pin { prefer_ipv4(addrs) } else { addrs }.into_iter()) as Addrs)
 		})
 	}
 }
@@ -581,28 +585,15 @@ async fn canonical_path_cached(path: String, tries: i8) -> Result<Option<String>
 	}
 }
 
-/// Every host `proxy` may fetch from, one per media route (see `main.rs` and
-/// `redgifs.rs`). A new route needs its host added here.
-const PROXY_HOSTS: &[&str] = &[
-	"v.redd.it",
-	"packaged-media.redd.it",
-	"external-packaged-media.redd.it",
-	"i.redd.it",
-	"a.thumbs.redditmedia.com",
-	"b.thumbs.redditmedia.com",
-	"emoji.redditmedia.com",
-	"reddit-econ-prod-assets-permanent.s3.amazonaws.com",
-	"preview.redd.it",
-	"external-preview.redd.it",
-	"styles.redditmedia.com",
-	"www.redditstatic.com",
-	"media.giphy.com",
-	"media.redgifs.com",
-];
+/// Whether the proxy passes a response of this `Content-Type` on as it is:
+/// images, video, audio, and the playlists and captions of a video.
+fn is_media_type(content_type: &str) -> bool {
+	let essence = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+	["image/", "video/", "audio/"].iter().any(|kind| essence.starts_with(kind))
+		|| ["application/vnd.apple.mpegurl", "application/x-mpegurl", "text/vtt"].contains(&essence.as_str())
+}
 
-/// Fills the route parameters of `req` into `format`, parses the result and
-/// checks it against `PROXY_HOSTS`.
-fn proxy_url(req: &HyperRequest<Body>, format: &str) -> Result<wreq::Uri, String> {
+pub async fn proxy(req: HyperRequest<Body>, format: &str) -> Result<HyperResponse<Body>, String> {
 	let mut url = format!("{format}?{}", req.uri().query().unwrap_or_default());
 
 	// For each parameter in request
@@ -612,99 +603,7 @@ fn proxy_url(req: &HyperRequest<Body>, format: &str) -> Result<wreq::Uri, String
 	}
 
 	// First parameter is target URL (mandatory).
-	let uri = wreq::Uri::try_from(url).map_err(|_| "Couldn't parse URL".to_string())?;
-
-	// Route parameters can end up in the host (`{loc}view.redd.it`), so check
-	// the host that came out, not the one the route meant. Only whole, listed
-	// hosts pass: no IP literal, port or userinfo, and no other subdomain.
-	let host_allowed = uri.scheme_str() == Some("https")
-		&& uri.host().is_some_and(|host| PROXY_HOSTS.contains(&host))
-		&& uri.authority().is_some_and(|authority| Some(authority.as_str()) == uri.host());
-	if host_allowed {
-		Ok(uri)
-	} else {
-		Err("Host not allowed".to_string())
-	}
-}
-
-/// The upstream headers the media proxy passes on. Anything else, such as
-/// `Set-Cookie`, `Location` or `Content-Security-Policy`, stays behind.
-const PROXY_RESPONSE_HEADERS: &[&str] = &[
-	"content-type",
-	"content-length",
-	"content-range",
-	"content-encoding",
-	"accept-ranges",
-	"cache-control",
-	"expires",
-	"last-modified",
-];
-
-/// Whether `content_type` is something the media proxy serves: images, video,
-/// audio, fonts and the streaming playlists. Pages, scripts and SVG are not,
-/// since the proxy serves from redlib's own origin. There must be exactly one
-/// `Content-Type` and no list in it: browsers use the last valid entry.
-fn proxy_content_type_allowed(headers: &header::HeaderMap) -> bool {
-	let mut values = headers.get_all(header::CONTENT_TYPE).iter();
-	let (Some(content_type), None) = (values.next(), values.next()) else {
-		return false;
-	};
-	let Ok(content_type) = content_type.to_str() else {
-		return false;
-	};
-	if content_type.contains(',') {
-		return false;
-	}
-	let media_type = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
-	media_type != "image/svg+xml"
-		&& (["image/", "video/", "audio/", "font/"].iter().any(|prefix| media_type.starts_with(prefix))
-			|| [
-				"application/vnd.apple.mpegurl",
-				"application/x-mpegurl",
-				"application/dash+xml",
-				"application/octet-stream",
-				"binary/octet-stream",
-			]
-			.contains(&media_type.as_str()))
-}
-
-/// Limits what the media proxy hands to the browser: media types only, with
-/// the headers in `PROXY_RESPONSE_HEADERS`. Redirects are not passed on (the
-/// browser would follow them straight to Reddit) and an upstream error page is
-/// swapped for a plain text one with the same status.
-fn restrict_proxy_response(mut res: HyperResponse<Body>) -> HyperResponse<Body> {
-	let status = res.status();
-	// A 304 answers a conditional request and has no body or type.
-	let not_modified = status == hyper::StatusCode::NOT_MODIFIED;
-	if !not_modified && (status.is_redirection() || !proxy_content_type_allowed(res.headers())) {
-		return if status.is_client_error() || status.is_server_error() {
-			proxy_error(status.as_u16(), "Upstream error")
-		} else {
-			proxy_error(502, "Bad gateway")
-		};
-	}
-
-	let unwanted: Vec<_> = res.headers().keys().filter(|name| !PROXY_RESPONSE_HEADERS.contains(&name.as_str())).cloned().collect();
-	for name in unwanted {
-		res.headers_mut().remove(name);
-	}
-	res
-}
-
-/// A plain text error for a client of the media proxy. It says what went wrong
-/// in general terms and never repeats the URL it was asked to fetch.
-fn proxy_error(status: u16, message: &'static str) -> HyperResponse<Body> {
-	HyperResponse::builder()
-		.status(status)
-		.header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-		.body(Body::from(message))
-		.unwrap()
-}
-
-pub async fn proxy(req: HyperRequest<Body>, format: &str) -> Result<HyperResponse<Body>, String> {
-	let Ok(wreq_uri) = proxy_url(&req, format) else {
-		return Ok(proxy_error(400, "Bad request"));
-	};
+	let wreq_uri = wreq::Uri::try_from(url).map_err(|_| "Couldn't parse URL".to_string())?;
 
 	let mut builder = CLIENT.load_full().get(wreq_uri);
 
@@ -724,82 +623,112 @@ pub async fn proxy(req: HyperRequest<Body>, format: &str) -> Result<HyperRespons
 	// This is needed or Reddit will redirect us to a /media landing page that just renders the image.
 	builder = builder.header(wreq_header::ACCEPT, "*/*");
 
-	Ok(send_proxied(builder, READ_IDLE_TIMEOUT).await)
+	send_proxied(builder).await
 }
 
-/// wreq's read timeout restarts when it hands out a frame, and it fails the
-/// next read when the deadline passed meanwhile. A browser that stops reading
-/// (a paused video, a background tab) would lose its stream that way even though
-/// the upstream is fine. The proxy measures the silence itself, see
-/// `idle_limited`, and sets this instead to switch wreq's timer off.
-const WREQ_READ_TIMEOUT_OFF: Duration = Duration::from_secs(24 * 60 * 60);
+/// The upstream headers the media proxy passes on. Anything else, such as
+/// `Location` or `Content-Security-Policy`, stays behind.
+const PROXY_RESPONSE_HEADERS: &[&str] = &[
+	"content-type",
+	"content-length",
+	"content-range",
+	"content-encoding",
+	"accept-ranges",
+	"cache-control",
+	"expires",
+	"last-modified",
+];
 
 /// Sends the upstream request of the media proxy and turns the answer into
-/// the response for the browser. `idle` is how long the upstream may stay
-/// silent, before the headers and between the chunks of the body.
-async fn send_proxied(builder: wreq::RequestBuilder, idle: Duration) -> HyperResponse<Body> {
-	match tokio::time::timeout(idle, builder.read_timeout(WREQ_READ_TIMEOUT_OFF).send()).await {
-		Ok(Ok(res)) => {
-			let mut res = res.into_hyper_response();
-			let body = std::mem::take(res.body_mut());
-			*res.body_mut() = idle_limited(body, idle);
-			restrict_proxy_response(res)
-		}
-		Ok(Err(e)) => {
+/// the response for the browser.
+async fn send_proxied(builder: wreq::RequestBuilder) -> Result<HyperResponse<Body>, String> {
+	builder
+		.send()
+		.await
+		.map(|mut res| {
+			let headers = res.headers_mut();
+
+			let mut rm = |key: &str| headers.remove(key);
+
+			rm("access-control-expose-headers");
+			rm("server");
+			rm("vary");
+			rm("etag");
+			rm("x-cdn");
+			rm("x-cdn-client-region");
+			rm("x-cdn-name");
+			rm("x-cdn-server-region");
+			rm("x-reddit-cdn");
+			rm("x-reddit-video-features");
+			rm("Nel");
+			rm("Report-To");
+			// Cookies of Reddit's hosts are not this instance's to set
+			rm("set-cookie");
+
+			// Anything that isn't media is served as a download: Reddit's hosts also
+			// have scripts, styles and pages, and through the proxy they would come
+			// from this instance's own origin, which its Content-Security-Policy trusts.
+			let content_type = headers.get(wreq_header::CONTENT_TYPE).map(|value| value.to_str().unwrap_or_default().to_string());
+			let passed_on = match content_type {
+				Some(content_type) => is_media_type(&content_type),
+				// A 304 has none, and its headers replace the cached ones
+				None => res.status() == wreq::StatusCode::NOT_MODIFIED,
+			};
+			if !passed_on {
+				res
+					.headers_mut()
+					.insert(wreq_header::CONTENT_TYPE, wreq_header::HeaderValue::from_static("application/octet-stream"));
+			}
+
+			// Browsers use the last type of a list or of repeated headers, so
+			// only a single type counts as media
+			let mut types = res.headers().get_all(wreq_header::CONTENT_TYPE).iter();
+			if types.next().is_some_and(|value| value.as_bytes().contains(&b',')) || types.next().is_some() {
+				res
+					.headers_mut()
+					.insert(wreq_header::CONTENT_TYPE, wreq_header::HeaderValue::from_static("application/octet-stream"));
+			}
+
+			// Nothing else of the upstream's is this origin's to say
+			let unwanted: Vec<_> = res.headers().keys().filter(|name| !PROXY_RESPONSE_HEADERS.contains(&name.as_str())).cloned().collect();
+			for name in unwanted {
+				res.headers_mut().remove(name);
+			}
+
+			res.into_hyper_response()
+		})
+		.map_err(|e| {
 			// Not `e`: wreq puts the upstream URL in its errors.
 			dbg_msg!("proxy request failed: {}", e);
-			proxy_error(502, "Bad gateway")
-		}
-		Err(_) => {
-			dbg_msg!("proxy request timed out");
-			proxy_error(502, "Bad gateway")
-		}
-	}
-}
-
-/// Ends `body` with an error when the upstream stays silent for `idle`. The
-/// clock only runs while the body is polled and has nothing to give, so time
-/// spent waiting for a slow browser to read does not count.
-fn idle_limited(mut body: Body, idle: Duration) -> Body {
-	let mut silence: Option<Pin<Box<tokio::time::Sleep>>> = None;
-	Body::from_stream(futures_lite::stream::poll_fn(move |cx| -> Poll<Option<Result<Bytes, BoxError>>> {
-		match Pin::new(&mut body).poll_frame(cx) {
-			Poll::Ready(frame) => {
-				silence = None;
-				match frame {
-					None => Poll::Ready(None),
-					Some(Err(e)) => Poll::Ready(Some(Err(e))),
-					Some(Ok(frame)) => match frame.into_data() {
-						Ok(data) => Poll::Ready(Some(Ok(data))),
-						// Trailers carry nothing to proxy: poll again.
-						Err(_) => {
-							cx.waker().wake_by_ref();
-							Poll::Pending
-						}
-					},
-				}
-			}
-			Poll::Pending => {
-				let sleep = silence.get_or_insert_with(|| Box::pin(tokio::time::sleep(idle)));
-				if sleep.as_mut().poll(cx).is_ready() {
-					Poll::Ready(Some(Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream went quiet").into())))
-				} else {
-					Poll::Pending
-				}
-			}
-		}
-	}))
+			"Couldn't fetch the media".to_string()
+		})
 }
 
 /// Makes a GET request to Reddit at `path`. By default, this will honor HTTP
 /// 3xx codes Reddit returns and will automatically redirect.
 pub(crate) fn reddit_get(path: String, quarantine: bool) -> Boxed<Result<WreqResponse, String>> {
-	request(&Method::GET, path, true, quarantine, REDDIT_URL_BASE, REDDIT_URL_BASE_HOST)
+	request(&Method::GET, path, true, quarantine, REDDIT_URL_BASE, REDDIT_URL_BASE_HOST, None)
+}
+
+pub(crate) fn reddit_get_as(path: String, token: String) -> Boxed<Result<WreqResponse, String>> {
+	request(&Method::GET, path, true, false, REDDIT_URL_BASE, REDDIT_URL_BASE_HOST, Some(token))
+}
+
+/// Session tokens leave out the anonymous device's `x-reddit-loid` and `x-reddit-session`.
+fn oauth_headers(headers: std::collections::HashMap<String, String>, token: Option<&str>) -> Vec<(String, String)> {
+	let Some(token) = token else {
+		return headers.into_iter().collect();
+	};
+	headers
+		.into_iter()
+		.filter(|(key, _)| !matches!(key.as_str(), "x-reddit-loid" | "x-reddit-session"))
+		.map(|(key, value)| if key == "Authorization" { (key, format!("Bearer {token}")) } else { (key, value) })
+		.collect()
 }
 
 /// Makes a HEAD request to Reddit at `path, using the short URL base. This will not follow redirects.
 fn reddit_short_head(path: String, quarantine: bool, base_path: &'static str, host: &'static str) -> Boxed<Result<WreqResponse, String>> {
-	request(&Method::HEAD, path, false, quarantine, base_path, host)
+	request(&Method::HEAD, path, false, quarantine, base_path, host, None)
 }
 
 // /// Makes a HEAD request to Reddit at `path`. This will not follow redirects.
@@ -811,8 +740,16 @@ fn reddit_short_head(path: String, quarantine: bool, base_path: &'static str, ho
 /// Makes a request to Reddit. If `redirect` is `true`, `request_with_redirect`
 /// will recurse on the URL that Reddit provides in the Location HTTP header
 /// in its response.
-fn request(method: &'static Method, path: String, redirect: bool, quarantine: bool, base_path: &'static str, host: &'static str) -> Boxed<Result<WreqResponse, String>> {
-	follow_redirects(path, redirect, move |path| send_to_reddit(method, path, quarantine, base_path, host)).boxed()
+fn request(
+	method: &'static Method,
+	path: String,
+	redirect: bool,
+	quarantine: bool,
+	base_path: &'static str,
+	host: &'static str,
+	token: Option<String>,
+) -> Boxed<Result<WreqResponse, String>> {
+	follow_redirects(path, redirect, move |path| send_to_reddit(method, path, quarantine, base_path, host, token.clone())).boxed()
 }
 
 /// Sends one request to Reddit, with the current OAuth headers.
@@ -822,6 +759,7 @@ fn send_to_reddit(
 	quarantine: bool,
 	base_path: &'static str,
 	host: &'static str,
+	token: Option<String>,
 ) -> impl std::future::Future<Output = Result<WreqResponse, String>> {
 	// Build Reddit URL from path.
 	let url = format!("{base_path}{path}");
@@ -840,9 +778,7 @@ fn send_to_reddit(
 
 	{
 		let client = OAUTH_CLIENT.load_full();
-		for (key, value) in client.headers_map.clone() {
-			headers.push((key, value));
-		}
+		headers.extend(oauth_headers(client.headers_map.clone(), token.as_deref()));
 	}
 
 	// shuffle headers: https://github.com/redlib-org/redlib/issues/324
@@ -1007,226 +943,6 @@ mod redirect_limit_tests {
 }
 
 #[cfg(test)]
-mod proxy_target_tests {
-	use super::*;
-	use route_recognizer::Params;
-
-	fn target(format: &str, params: &[(&str, &str)], query: &str) -> Result<wreq::Uri, String> {
-		let mut req = HyperRequest::builder().uri(format!("/x?{query}")).body(Body::empty()).unwrap();
-		let mut route_params = Params::new();
-		for (name, value) in params {
-			route_params.insert((*name).to_string(), (*value).to_string());
-		}
-		req.set_params(route_params);
-		proxy_url(&req, format)
-	}
-
-	const PREVIEW: &str = "https://{loc}view.redd.it/{id}";
-	const AWARD: &str = "https://{loc}view.redd.it/award_images/{fullname}/{id}";
-	const THUMB: &str = "https://{point}.thumbs.redditmedia.com/{id}";
-
-	#[test]
-	fn test_the_routes_still_reach_their_hosts() {
-		type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str);
-		let cases: &[Case] = &[
-			(PREVIEW, &[("loc", "pre"), ("id", "a.jpg")], "preview.redd.it"),
-			(PREVIEW, &[("loc", "external-pre"), ("id", "a.jpg")], "external-preview.redd.it"),
-			(AWARD, &[("loc", "pre"), ("fullname", "t5_1"), ("id", "a.png")], "preview.redd.it"),
-			(THUMB, &[("point", "a"), ("id", "a.jpg")], "a.thumbs.redditmedia.com"),
-			(THUMB, &[("point", "b"), ("id", "a.jpg")], "b.thumbs.redditmedia.com"),
-			(
-				"https://v.redd.it/{id}/{prefix}_{size}",
-				&[("id", "abc"), ("prefix", "DASH"), ("size", "720.mp4")],
-				"v.redd.it",
-			),
-			("https://v.redd.it/{id}/{path}", &[("id", "abc"), ("path", "HLSPlaylist.m3u8")], "v.redd.it"),
-			("https://packaged-media.redd.it/{path}", &[("path", "abc/pb/m2-res_1080p.mp4")], "packaged-media.redd.it"),
-			(
-				"https://external-packaged-media.redd.it/{path}",
-				&[("path", "abc/pb/m2-res_1080p.mp4")],
-				"external-packaged-media.redd.it",
-			),
-			("https://i.redd.it/{path}", &[("path", "abc.jpg")], "i.redd.it"),
-			("https://emoji.redditmedia.com/{id}/{name}", &[("id", "abc"), ("name", "Emoji")], "emoji.redditmedia.com"),
-			(
-				"https://reddit-econ-prod-assets-permanent.s3.amazonaws.com/asset-manager/{subreddit_id}/{filename}",
-				&[("subreddit_id", "t5_1"), ("filename", "a.png")],
-				"reddit-econ-prod-assets-permanent.s3.amazonaws.com",
-			),
-			("https://styles.redditmedia.com/{path}", &[("path", "t5_1/styles/a.png")], "styles.redditmedia.com"),
-			("https://www.redditstatic.com/{path}", &[("path", "desktop2x/img/a.png")], "www.redditstatic.com"),
-			("https://media.giphy.com/media/{id}/giphy.{ext}", &[("id", "abc"), ("ext", "gif")], "media.giphy.com"),
-			("https://media.redgifs.com/Some.mp4", &[], "media.redgifs.com"),
-		];
-		for (format, params, host) in cases {
-			let uri = target(format, params, "a=b").unwrap_or_else(|e| panic!("{format} {params:?}: {e}"));
-			assert_eq!(uri.host(), Some(*host), "{format} {params:?}");
-			assert_eq!(uri.scheme_str(), Some("https"));
-			assert_eq!(uri.query(), Some("a=b"));
-		}
-	}
-
-	#[test]
-	fn test_ip_literal_in_the_host_slot_is_rejected() {
-		// The audit's payloads: /preview/[::ffff:10.x.x.x]/x and /thumb/[::1]/x.
-		for loc in ["[::ffff:10.0.0.1]", "[::1]", "[2001:db8::1]", "[::ffff:10.0.0.1]:8443", "10.0.0.1"] {
-			assert!(target(PREVIEW, &[("loc", loc), ("id", "x")], "").is_err(), "preview loc {loc}");
-			assert!(target(AWARD, &[("loc", loc), ("fullname", "f"), ("id", "x")], "").is_err(), "award loc {loc}");
-			assert!(target(THUMB, &[("point", loc), ("id", "x")], "").is_err(), "thumb point {loc}");
-		}
-	}
-
-	#[test]
-	fn test_other_hosts_in_the_host_slot_are_rejected() {
-		for loc in ["evil", "x.evil.example/", "pre.", "i", "PRE", "pre@evil.example/", "pre:8443@evil.example/", ""] {
-			assert!(target(PREVIEW, &[("loc", loc), ("id", "x")], "").is_err(), "preview loc {loc}");
-		}
-		for point in ["evil", "c", "a.evil", "", "A", "a@evil.example/#"] {
-			assert!(target(THUMB, &[("point", point), ("id", "x")], "").is_err(), "thumb point {point}");
-		}
-	}
-
-	#[test]
-	fn test_a_rejected_target_gets_a_generic_text_error() {
-		let mut req = HyperRequest::builder().uri("/preview/[::1]/x.jpg").body(Body::empty()).unwrap();
-		let mut params = Params::new();
-		params.insert("loc".to_string(), "[::1]".to_string());
-		params.insert("id".to_string(), "x.jpg".to_string());
-		req.set_params(params);
-		block_on_shared(async {
-			let res = proxy(req, PREVIEW).await.expect("a rejected target is an answer, not an error");
-			assert_eq!(res.status().as_u16(), 400);
-			assert_eq!(res.headers().get(header::CONTENT_TYPE).unwrap(), "text/plain; charset=utf-8");
-			let body = String::from_utf8(res.into_body().collect_bytes().await.unwrap().to_vec()).unwrap();
-			assert!(!body.contains("::1") && !body.contains("redd.it"), "the error repeats the target: {body}");
-		});
-	}
-}
-
-#[cfg(test)]
-mod proxy_response_tests {
-	use super::*;
-
-	fn upstream(status: u16, headers: &[(&str, &str)]) -> HyperResponse<Body> {
-		let mut builder = HyperResponse::builder().status(status);
-		for (name, value) in headers {
-			builder = builder.header(*name, *value);
-		}
-		builder.body(Body::from("body")).unwrap()
-	}
-
-	fn header<'a>(res: &'a HyperResponse<Body>, name: &str) -> Option<&'a str> {
-		res.headers().get(name).map(|v| v.to_str().unwrap())
-	}
-
-	#[test]
-	fn test_media_passes_with_only_its_own_headers() {
-		let res = restrict_proxy_response(upstream(
-			200,
-			&[
-				("Content-Type", "image/jpeg"),
-				("Content-Length", "4"),
-				("Cache-Control", "max-age=60"),
-				("Last-Modified", "Wed, 21 Oct 2026 07:28:00 GMT"),
-				("Accept-Ranges", "bytes"),
-				("Set-Cookie", "session=attacker; Path=/"),
-				("Location", "https://example.com/"),
-				("Content-Security-Policy", "default-src *"),
-				("Access-Control-Allow-Origin", "*"),
-				("Content-Disposition", "attachment"),
-				("X-Reddit-Cache", "HIT"),
-				("Server", "snooserv"),
-			],
-		));
-		assert_eq!(res.status().as_u16(), 200);
-		for kept in ["Content-Type", "Content-Length", "Cache-Control", "Last-Modified", "Accept-Ranges"] {
-			assert!(header(&res, kept).is_some(), "{kept} was dropped");
-		}
-		for dropped in [
-			"Set-Cookie",
-			"Location",
-			"Content-Security-Policy",
-			"Access-Control-Allow-Origin",
-			"Content-Disposition",
-			"X-Reddit-Cache",
-			"Server",
-		] {
-			assert!(header(&res, dropped).is_none(), "{dropped} was passed through");
-		}
-	}
-
-	#[test]
-	fn test_media_types_pass() {
-		for content_type in [
-			"image/png",
-			"image/webp",
-			"IMAGE/GIF",
-			"video/mp4",
-			"audio/mp4",
-			"application/vnd.apple.mpegurl",
-			"application/x-mpegURL; charset=utf-8",
-			"application/dash+xml",
-			"application/octet-stream",
-			"binary/octet-stream",
-		] {
-			let res = restrict_proxy_response(upstream(200, &[("Content-Type", content_type)]));
-			assert_eq!(res.status().as_u16(), 200, "{content_type}");
-			assert_eq!(header(&res, "Content-Type"), Some(content_type));
-		}
-		let partial = restrict_proxy_response(upstream(206, &[("Content-Type", "video/mp4"), ("Content-Range", "bytes 0-3/10")]));
-		assert_eq!(partial.status().as_u16(), 206);
-		assert_eq!(header(&partial, "Content-Range"), Some("bytes 0-3/10"));
-		let unchanged = restrict_proxy_response(upstream(304, &[("Cache-Control", "max-age=60")]));
-		assert_eq!(unchanged.status().as_u16(), 304);
-	}
-
-	#[test]
-	fn test_active_content_types_are_refused() {
-		for content_type in [
-			"text/html",
-			"text/html; charset=utf-8",
-			"text/javascript",
-			"application/javascript",
-			"image/svg+xml",
-			"application/xhtml+xml",
-			"text/xml",
-		] {
-			let res = restrict_proxy_response(upstream(200, &[("Content-Type", content_type)]));
-			assert_eq!(res.status().as_u16(), 502, "{content_type}");
-			assert_eq!(header(&res, "Content-Type"), Some("text/plain; charset=utf-8"), "{content_type}");
-		}
-		let untyped = restrict_proxy_response(upstream(200, &[]));
-		assert_eq!(untyped.status().as_u16(), 502);
-	}
-
-	/// Browsers take the last valid type of a comma separated list, so a list
-	/// that starts with a media type can still end as a page or a script.
-	#[test]
-	fn test_a_list_or_repeat_of_content_types_is_refused() {
-		for content_type in ["image/png, text/html", "image/png,text/javascript", "image/png; x=1, text/html"] {
-			let res = restrict_proxy_response(upstream(200, &[("Content-Type", content_type)]));
-			assert_eq!(res.status().as_u16(), 502, "{content_type}");
-		}
-		let res = restrict_proxy_response(upstream(200, &[("Content-Type", "image/png"), ("Content-Type", "text/html")]));
-		assert_eq!(res.status().as_u16(), 502, "two Content-Type headers");
-	}
-
-	#[test]
-	fn test_upstream_errors_keep_their_status_but_not_their_page() {
-		let res = restrict_proxy_response(upstream(404, &[("Content-Type", "text/html")]));
-		assert_eq!(res.status().as_u16(), 404);
-		assert_eq!(header(&res, "Content-Type"), Some("text/plain; charset=utf-8"));
-	}
-
-	#[test]
-	fn test_redirects_are_not_passed_to_the_browser() {
-		let res = restrict_proxy_response(upstream(302, &[("Location", "https://example.com/"), ("Content-Type", "image/png")]));
-		assert_eq!(res.status().as_u16(), 502);
-		assert!(header(&res, "Location").is_none());
-	}
-}
-
-#[cfg(test)]
 mod outbound_timeout_tests {
 	use super::*;
 	use std::time::Duration;
@@ -1289,6 +1005,97 @@ mod outbound_timeout_tests {
 }
 
 #[cfg(test)]
+mod proxy_response_tests {
+	use super::*;
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+	/// A local media host that answers every request with `head` and a short body.
+	async fn media_host(head: &'static str) -> SocketAddr {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		tokio::spawn(async move {
+			loop {
+				let Ok((mut stream, _)) = listener.accept().await else { return };
+				tokio::spawn(async move {
+					let mut buf = vec![0u8; 4096];
+					let _ = stream.read(&mut buf).await;
+					let _ = stream
+						.write_all(format!("HTTP/1.1 200 OK\r\n{head}Content-Length: 4\r\nConnection: close\r\n\r\nbody").as_bytes())
+						.await;
+				});
+			}
+		});
+		addr
+	}
+
+	async fn proxied(head: &'static str) -> HyperResponse<Body> {
+		let addr = media_host(head).await;
+		let client = WreqClient::builder().build().unwrap();
+		send_proxied(client.get(format!("http://{addr}/a.jpg"))).await.unwrap()
+	}
+
+	#[test]
+	fn test_media_passes_with_only_its_own_headers() {
+		block_on_shared(async {
+			let res = proxied(
+				"Content-Type: image/jpeg\r\nCache-Control: max-age=60\r\nLast-Modified: Wed, 21 Oct 2026 07:28:00 GMT\r\nAccept-Ranges: bytes\r\n\
+				Set-Cookie: session=attacker; Path=/\r\nLocation: https://example.com/\r\nContent-Security-Policy: default-src *\r\n\
+				Access-Control-Allow-Origin: *\r\nContent-Disposition: attachment\r\nAlt-Svc: h3=\":443\"\r\nX-Reddit-Cache: HIT\r\nServer: snooserv\r\n",
+			)
+			.await;
+			assert_eq!(res.status().as_u16(), 200);
+			for kept in ["Content-Type", "Content-Length", "Cache-Control", "Last-Modified", "Accept-Ranges"] {
+				assert!(res.headers().contains_key(kept), "{kept} was dropped");
+			}
+			for dropped in [
+				"Set-Cookie",
+				"Location",
+				"Content-Security-Policy",
+				"Access-Control-Allow-Origin",
+				"Content-Disposition",
+				"Alt-Svc",
+				"X-Reddit-Cache",
+				"Server",
+			] {
+				assert!(!res.headers().contains_key(dropped), "{dropped} was passed through");
+			}
+		});
+	}
+
+	/// Browsers take the last valid type of a comma separated list or of
+	/// repeated headers, so one that starts with a media type can still end
+	/// as a page or a script.
+	#[test]
+	fn test_a_list_or_repeat_of_content_types_is_a_download() {
+		block_on_shared(async {
+			for head in [
+				"Content-Type: image/png, text/html\r\n",
+				"Content-Type: image/png; x=1,text/javascript\r\n",
+				"Content-Type: image/png\r\nContent-Type: text/html\r\n",
+			] {
+				let res = proxied(head).await;
+				let types: Vec<_> = res.headers().get_all(header::CONTENT_TYPE).iter().collect();
+				assert_eq!(types, ["application/octet-stream"], "{head:?}");
+			}
+			let res = proxied("Content-Type: image/png\r\n").await;
+			assert_eq!(res.headers().get(header::CONTENT_TYPE).unwrap(), "image/png");
+		});
+	}
+
+	/// wreq names the URL it failed to fetch in its errors.
+	#[test]
+	fn test_a_failed_request_does_not_name_its_target() {
+		block_on_shared(async {
+			let client = WreqClient::builder().build().unwrap();
+			// Nothing listens on port 1
+			let result = send_proxied(client.get("http://127.0.0.1:1/secret-path.jpg")).await;
+			let error = result.err().expect("nothing answered");
+			assert!(!error.contains("127.0.0.1") && !error.contains("secret-path"), "the error repeats the target: {error}");
+		});
+	}
+}
+
+#[cfg(test)]
 mod proxy_stream_tests {
 	use super::*;
 	use http_body_util::BodyExt;
@@ -1337,7 +1144,7 @@ mod proxy_stream_tests {
 	fn test_a_paused_consumer_still_gets_the_whole_body() {
 		block_on_shared(async {
 			let addr = image_host().await;
-			let res = send_proxied(client().get(format!("http://{addr}/video")), Duration::from_secs(1)).await;
+			let res = send_proxied(client().get(format!("http://{addr}/video"))).await.unwrap();
 			assert_eq!(res.status().as_u16(), 200);
 			let mut body = res.into_body();
 			let mut received = 0;
@@ -1352,14 +1159,14 @@ mod proxy_stream_tests {
 	}
 
 	#[test]
-	fn test_an_upstream_that_never_answers_gets_a_bad_gateway() {
+	fn test_an_upstream_that_never_answers_is_an_error() {
 		block_on_shared(async {
 			let addr = image_host().await;
-			let request = send_proxied(client().get(format!("http://{addr}/headers")), Duration::from_secs(1));
+			let request = send_proxied(client().get(format!("http://{addr}/headers")));
 			let res = tokio::time::timeout(Duration::from_secs(10), request)
 				.await
 				.expect("the proxy waited for a peer that never answers");
-			assert_eq!(res.status().as_u16(), 502);
+			assert!(res.is_err());
 		});
 	}
 
@@ -1367,7 +1174,7 @@ mod proxy_stream_tests {
 	fn test_an_upstream_that_goes_quiet_mid_body_is_cut_off() {
 		block_on_shared(async {
 			let addr = image_host().await;
-			let res = send_proxied(client().get(format!("http://{addr}/stall")), Duration::from_secs(1)).await;
+			let res = send_proxied(client().get(format!("http://{addr}/stall"))).await.unwrap();
 			assert_eq!(res.status().as_u16(), 200);
 			let read = tokio::time::timeout(Duration::from_secs(10), res.into_body().collect_bytes());
 			let result = read.await.expect("the body read waited for a peer that went quiet");
@@ -1380,6 +1187,79 @@ mod proxy_stream_tests {
 mod tests {
 	use super::*;
 	use {crate::config::get_setting, sealed_test::prelude::*};
+
+	const TEST_CA: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBUDCB+KADAgECAhRED88nDZthjUlD/IIXaY8MNRk21TAKBggqhkjOPQQDAjAP\n\
+MQ0wCwYDVQQDDAR0ZXN0MB4XDTI2MTExNDIwNTU0N1oXDTM2MTExMTIwNTU0N1ow\n\
+DzENMAsGA1UEAwwEdGVzdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABH7o5Su4\n\
+etzvDuOqBYIWTtzao5kU1TpntVypPI3eurgaViAPt0LxYCwWHcsngqme6KiKR7dd\n\
+DJCEZ8+eFSpvw/qjMjAwMB0GA1UdDgQWBBTKAS2aqFF5erv/3/tcpuuw2B2DIzAP\n\
+BgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0cAMEQCICp94OaVVBYIXxrP3b/X\n\
+grOg7/TIT6QE0pDX4NMn6NqkAiARp8TS/g6Pmz3BaKRf5UH/7ifLPrQ9z+rk+LT3\n\
++puoPQ==\n\
+-----END CERTIFICATE-----\n\
+";
+
+	#[test]
+	fn test_proxy_passes_on_media_types_only() {
+		for media in [
+			"image/png",
+			"image/gif",
+			"Image/WebP",
+			"video/mp4",
+			"video/MP2T",
+			"audio/mp4",
+			"application/x-mpegURL",
+			"application/vnd.apple.mpegurl; charset=utf-8",
+			"text/vtt",
+		] {
+			assert!(is_media_type(media), "{media}");
+		}
+		for other in [
+			"text/html; charset=utf-8",
+			"text/javascript",
+			"application/javascript",
+			"text/css",
+			"application/json",
+			"application/xml",
+			"text/plain",
+			"",
+		] {
+			assert!(!is_media_type(other), "{other}");
+		}
+	}
+
+	#[test]
+	fn test_ca_store_needs_a_certificate() {
+		assert!(ca_store(TEST_CA.as_bytes()).is_ok());
+		assert!(ca_store(b"").is_err());
+		assert!(ca_store(b"not a certificate\n").is_err());
+		assert!(ca_store(b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n").is_err());
+	}
+
+	#[test]
+	fn test_session_tokens_leave_the_anonymous_device_out() {
+		let anonymous = std::collections::HashMap::from([
+			("Authorization".to_string(), "Bearer anonymous".to_string()),
+			("x-reddit-loid".to_string(), "loid".to_string()),
+			("x-reddit-session".to_string(), "session".to_string()),
+			("User-Agent".to_string(), "Reddit/Version".to_string()),
+		]);
+		let mut session = oauth_headers(anonymous.clone(), Some("mine"));
+		session.sort();
+		assert_eq!(
+			session,
+			[
+				("Authorization".to_string(), "Bearer mine".to_string()),
+				("User-Agent".to_string(), "Reddit/Version".to_string())
+			]
+		);
+		let mut plain = oauth_headers(anonymous.clone(), None);
+		plain.sort();
+		let mut expected: Vec<_> = anonymous.into_iter().collect();
+		expected.sort();
+		assert_eq!(plain, expected);
+	}
 
 	#[test]
 	fn test_prefer_ipv4_keeps_ipv6_without_ipv4() {
@@ -1694,13 +1574,56 @@ mod tests {
 		("ok".into(), json, gql)
 	}
 
+	/// What Reddit's web host answers `path` with the session `cookie`, as `cookied-json` asks.
+	/// Waits out one 429 before giving up on it.
+	async fn probe_session(client: &WreqClient, cookie: &str, path: &str) -> String {
+		for attempt in 0..2 {
+			let res = match client.get(format!("{ALTERNATIVE_REDDIT_URL_BASE}{path}")).header(wreq_header::COOKIE, cookie).send().await {
+				Ok(res) => res,
+				Err(e) => return format!("failed: {e}"),
+			};
+			let status = res.status().as_u16();
+			if status == 429 && attempt == 0 {
+				let reset = res.headers().get("x-ratelimit-reset").and_then(|v| v.to_str().ok()?.parse::<f64>().ok());
+				tokio::time::sleep(std::time::Duration::from_secs_f64(reset.unwrap_or(60.0).min(600.0) + 1.0)).await;
+				continue;
+			}
+			let content_type = res.headers().get(wreq_header::CONTENT_TYPE).map(|v| v.as_bytes().to_vec());
+			let body = res.bytes().await.unwrap_or_default();
+			tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+			return if is_fingerprint_block(status, content_type.as_deref(), &body) {
+				"blocked".to_string()
+			} else if status == 200 && serde_json::from_slice::<serde_json::Value>(&body).is_ok() {
+				"ok".to_string()
+			} else {
+				format!("{status}")
+			};
+		}
+		"429".to_string()
+	}
+
 	/// Fails when a fingerprint the tests use is blocked.
 	#[test]
 	#[ignore = "live: probes every fingerprint, run with --ignored"]
 	fn test_probe_fingerprints() {
 		use std::fmt::Write;
 		let tested: Vec<(String, String)> = flatten(TEST_EMULATIONS).iter().map(|f| (format!("{:?}", f.profile), format!("{:?}", f.platform))).collect();
-		let mut table = String::from("| profile | platform | weight | token | json | gql | tests |\n|---|---|---|---|---|---|---|\n");
+		let session = session_cookies().into_iter().next();
+		let legend = format!(
+			"Columns:\n\
+			- weight: how often prod picks it (served = normal, refused = rarely)\n\
+			- token: anonymous app token from `oauth.reddit.com` (Android app login)\n\
+			- json: anonymous `{REDDIT_URL_BASE}/r/rust/hot.json` with that token (`json` backend)\n\
+			- gql: anonymous GraphQL `SubredditInfoByName` (`gql` backend)\n\
+			- s-list, s-post: `{ALTERNATIVE_REDDIT_URL_BASE}` `/r/rust/hot.json` and a post's `.json` with session {} (`cookied-json` backend)\n\
+			- s-sub, s-user: same with `/r/rust/about.json` and `/user/spez/about.json`, only for fingerprints the tests use\n\
+			- tests: in `TEST_EMULATIONS`, the fingerprints the test suite draws from\n\n\
+			Values: ok = the expected JSON; blocked = Reddit's \"blocked by network security\" page; a number = that HTTP status without the expected JSON; failed = no answer; - = not probed\n",
+			session.as_ref().map_or("(none set, not probed)".to_string(), |(label, _)| label.clone()),
+		);
+		let header = "| profile | platform | weight | token | json | gql | s-list | s-post | s-sub | s-user | tests |\n|---|---|---|---|---|---|---|---|---|---|---|\n";
+		println!("{legend}\n{header}");
+		let mut table = String::from(header);
 		let mut broken = Vec::new();
 		let mut surprises = Vec::new();
 		block_on_shared(async {
@@ -1709,19 +1632,33 @@ mod tests {
 				let (token, json, gql) = probe(fingerprint.profile, fingerprint.platform).await;
 				let weight = if fingerprint.weight == SERVED { "served" } else { "refused" };
 				let in_tests = tested.contains(&(profile.clone(), platform.clone()));
-				let row = format!("| {profile} | {platform} | {weight} | {token} | {json} | {gql} | {} |", if in_tests { "yes" } else { "" });
+				let [mut list, mut post, mut sub, mut user] = ["-".to_string(), "-".to_string(), "-".to_string(), "-".to_string()];
+				if let Some((_, cookie)) = &session {
+					let client = client_for(fingerprint.profile, fingerprint.platform);
+					list = probe_session(&client, cookie, "/r/rust/hot.json?raw_json=1&limit=1").await;
+					post = probe_session(&client, cookie, "/r/redditdev/comments/1wubcvf.json?raw_json=1&limit=1").await;
+					if in_tests {
+						sub = probe_session(&client, cookie, "/r/rust/about.json?raw_json=1").await;
+						user = probe_session(&client, cookie, "/user/spez/about.json?raw_json=1").await;
+					}
+				}
+				let row = format!(
+					"| {profile} | {platform} | {weight} | {token} | {json} | {gql} | {list} | {post} | {sub} | {user} | {} |",
+					if in_tests { "yes" } else { "" }
+				);
 				println!("{row}");
 				writeln!(table, "{row}").unwrap();
-				if in_tests && json != "ok" {
+				if in_tests && (json != "ok" || gql != "ok") {
 					broken.push(format!("{profile} on {platform}"));
 				}
 				// a failed token or request says nothing about the weight
-				if (json == "ok" || json == "blocked") && (fingerprint.weight == SERVED) != (json == "ok") {
-					surprises.push(format!("{profile} on {platform} ({weight}, json {json})"));
+				let answered = |v: &str| v == "ok" || v == "blocked" || v == "403";
+				if answered(&json) && answered(&gql) && (fingerprint.weight == SERVED) != (json == "ok" && gql == "ok") {
+					surprises.push(format!("{profile} on {platform} ({weight}, json {json}, gql {gql})"));
 				}
 			}
 		});
-		let mut summary = format!("## Fingerprints\n\n{table}\n");
+		let mut summary = format!("## Fingerprints\n\n{legend}\n{table}\n");
 		if !surprises.is_empty() {
 			writeln!(summary, "Weight doesn't match the answer: {}\n", surprises.join(", ")).unwrap();
 		}

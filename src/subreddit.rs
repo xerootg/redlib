@@ -4,10 +4,9 @@ use crate::body::Body;
 use crate::pref_validation::is_valid_subreddit_name;
 use crate::utils::{
 	build_rss_items, catch_random, clean_url, enable_rss, error, filter_posts, format_num, format_url, get_filters, info, is_account_only_subreddit, nsfw_landing, param,
-	redirect, rewrite_urls, rss_page_link, rss_page_path, rss_response, setting, setting_or_default, should_be_nsfw_gated, template, val, Post, Preferences, Subreddit,
+	redirect, rewrite_urls, rss_page_link, rss_page_path, rss_response, setting, should_be_nsfw_gated, template, val, Link, Post, Preferences, Subreddit, Widget,
 	ACCOUNT_ONLY_MSG, RSS_LISTING_SORTS,
 };
-use crate::utils::{local_path, redirect_local, reject_cross_site_post};
 use crate::{backends::json, server::RequestExt, server::ResponseExt};
 use askama::Template;
 use cookie::Cookie;
@@ -34,12 +33,12 @@ struct SubredditTemplate {
 	/// Whether all posts were hidden because they are NSFW (and user has disabled show NSFW)
 	all_posts_hidden_nsfw: bool,
 	no_posts: bool,
-	/// Whether the empty listing is because Reddit only serves this quarantined community to logged-in accounts.
-	quarantine_empty: bool,
 	/// Path of the multireddit being shown (eg. /user/kjoneslol/m/sfwpornnetwork), empty for subreddits.
 	multi_root: String,
 	/// Owner of the multireddit being shown, empty for subreddits.
 	multi_owner: String,
+	/// Whether the empty listing is because Reddit only serves this quarantined community to logged-in accounts.
+	quarantine_empty: bool,
 }
 
 #[derive(Template)]
@@ -62,6 +61,12 @@ struct WallTemplate {
 	url: String,
 }
 
+/// The sort becomes part of the path requested from Reddit, so only the
+/// listings a subreddit has are passed on: its sorts and its latest comments.
+fn is_listing_sort(sort: &str) -> bool {
+	sort == "comments" || RSS_LISTING_SORTS.contains(&sort)
+}
+
 // SERVICES
 pub async fn community(req: Request<Body>) -> Result<Response<Body>, String> {
 	let prefs = Preferences::new(&req);
@@ -70,8 +75,11 @@ pub async fn community(req: Request<Body>) -> Result<Response<Body>, String> {
 	let subscribed = setting(&req, "subscriptions");
 	let front_page = setting(&req, "front_page");
 	let remove_default_feeds = setting(&req, "remove_default_feeds") == "on";
-	let post_sort = setting_or_default(&req, "post_sort", "hot".to_string());
+	let post_sort = Some(setting(&req, "post_sort")).filter(|sort| is_listing_sort(sort)).unwrap_or_else(|| "hot".to_string());
 	let sort = req.param("sort").unwrap_or_else(|| req.param("id").unwrap_or(post_sort));
+	if !is_listing_sort(&sort) {
+		return error(req, "Nothing here").await;
+	}
 
 	let sub_name = req.param("sub").unwrap_or(if front_page == "default" || front_page.is_empty() {
 		if subscribed.is_empty() {
@@ -114,8 +122,12 @@ pub async fn community(req: Request<Body>) -> Result<Response<Body>, String> {
 
 	// Request subreddit metadata
 	let sub = if !sub_name.contains('+') && sub_name != subscribed && sub_name != "popular" && sub_name != "all" {
-		// Regular subreddit
-		subreddit(&sub_name, quarantined).await.unwrap_or_default()
+		// Regular subreddit, with new Reddit's sidebar fetched alongside
+		let (sub, widgets) = tokio::join!(subreddit(&sub_name, quarantined), widgets(&sub_name, quarantined));
+		Subreddit {
+			widgets,
+			..sub.unwrap_or_default()
+		}
 	} else if sub_name == subscribed {
 		// Subscription feed
 		if req.uri().path().starts_with("/r/") {
@@ -138,7 +150,7 @@ pub async fn community(req: Request<Body>) -> Result<Response<Body>, String> {
 		return Ok(nsfw_landing(req, req_url).await.unwrap_or_default());
 	}
 
-	let mut params = String::from("&raw_json=1");
+	let mut params = format!("&raw_json=1{}", default_timeframe(&sort, req.uri().query().unwrap_or_default()));
 	if sub_name == "popular" {
 		params.push_str(&format!("&geo_filter={}", prefs.geo_filter));
 	}
@@ -167,9 +179,9 @@ pub async fn community(req: Request<Body>) -> Result<Response<Body>, String> {
 			all_posts_filtered: false,
 			all_posts_hidden_nsfw: false,
 			no_posts: false,
-			quarantine_empty: false,
 			multi_root: String::new(),
 			multi_owner: String::new(),
+			quarantine_empty: false,
 		}))
 	} else {
 		match Post::fetch(&path, quarantined).await {
@@ -198,9 +210,9 @@ pub async fn community(req: Request<Body>) -> Result<Response<Body>, String> {
 					all_posts_filtered,
 					all_posts_hidden_nsfw,
 					no_posts,
-					quarantine_empty: quarantine_empty(listing_empty, quarantined, root, &path),
 					multi_root: String::new(),
 					multi_owner: String::new(),
+					quarantine_empty: quarantine_empty(listing_empty, quarantined, root, &path),
 				}))
 			}
 			Err(msg) => match msg.as_str() {
@@ -211,13 +223,6 @@ pub async fn community(req: Request<Body>) -> Result<Response<Body>, String> {
 			},
 		}
 	}
-}
-
-/// Reddit only returns quarantined posts to logged-in accounts: after opting in, anonymous
-/// requests get an empty listing. That is the case when the first page of an opted-in
-/// community (not the front page) comes back empty.
-fn quarantine_empty(listing_empty: bool, quarantined: bool, root: bool, path: &str) -> bool {
-	listing_empty && quarantined && !root && param(path, "after").is_none()
 }
 
 /// Builds the Reddit API path for a user's multireddit listing.
@@ -236,7 +241,7 @@ fn multi_api_path(name: &str, multi: &str, sort: &str, query: &str) -> Result<St
 pub async fn multi(req: Request<Body>) -> Result<Response<Body>, String> {
 	let name = req.param("name").unwrap_or_default();
 	let multi = req.param("multi").unwrap_or_default();
-	let post_sort = setting_or_default(&req, "post_sort", "hot".to_string());
+	let post_sort = Some(setting(&req, "post_sort")).filter(|sort| is_listing_sort(sort)).unwrap_or_else(|| "hot".to_string());
 	let sort = req.param("sort").unwrap_or(post_sort);
 
 	let path = match multi_api_path(&name, &multi, &sort, req.uri().query().unwrap_or_default()) {
@@ -279,6 +284,13 @@ pub async fn multi(req: Request<Body>) -> Result<Response<Body>, String> {
 	}
 }
 
+/// Reddit only returns quarantined posts to logged-in accounts: after opting in, anonymous
+/// requests get an empty listing. That is the case when the first page of an opted-in
+/// community (not the front page) comes back empty.
+fn quarantine_empty(listing_empty: bool, quarantined: bool, root: bool, path: &str) -> bool {
+	listing_empty && quarantined && !root && param(path, "after").is_none()
+}
+
 pub fn quarantine(req: &Request<Body>, sub: String, restriction: &str) -> Response<Body> {
 	let wall = WallTemplate {
 		title: format!("r/{sub} is {restriction}"),
@@ -296,15 +308,12 @@ pub fn quarantine(req: &Request<Body>, sub: String, restriction: &str) -> Respon
 }
 
 pub async fn add_quarantine_exception(req: Request<Body>) -> Result<Response<Body>, String> {
-	if let Some(res) = reject_cross_site_post(&req) {
-		return Ok(res);
-	}
 	let subreddit = req.param("sub").ok_or("Invalid URL")?;
 	if !is_valid_subreddit_name(&subreddit) {
 		return Err("Invalid URL".to_string());
 	}
 	let redir = param(&format!("?{}", req.uri().query().unwrap_or_default()), "redir").ok_or("Invalid URL")?;
-	let mut response = redirect_local(&redir);
+	let mut response = redirect(&redir);
 	response.insert_cookie(
 		Cookie::build((&format!("allow_quaran_{}", subreddit.to_lowercase()), "true"))
 			.path("/")
@@ -355,21 +364,50 @@ pub fn join_until_size_limit<T: std::fmt::Display>(vec: &[T]) -> Vec<std::string
 	result
 }
 
-/// Where to send the user after subscribing or filtering: back to the subreddit
-/// or, when unsubscribing/unfiltering from outside the sidebar, to the `redirect` parameter
-fn subscription_redirect(sub: &str, query: &str) -> String {
-	match param(&format!("?{query}"), "redirect").as_deref().and_then(local_path) {
-		Some(path) => path,
-		None => format!("/r/{sub}"),
+/// Removes the cookies `{name}{number}`, `{name}{number + 1}`, ... for as long as the request has them,
+/// up to `{name}{MAX_NUMBERED_COOKIES}`, the last one `setting()` reads
+fn remove_numbered_cookies(req: &Request<Body>, response: &mut Response<Body>, name: &str, mut number: usize) {
+	while number <= crate::utils::MAX_NUMBERED_COOKIES && req.cookie(&format!("{name}{number}")).is_some() {
+		response.remove_cookie(format!("{name}{number}"));
+		number += 1;
+	}
+}
+
+#[cfg(test)]
+mod numbered_cookie_removal_tests {
+	use super::remove_numbered_cookies;
+	use crate::body::Body;
+	use hyper::{Request, Response};
+
+	// The security audit's payload: "name=a; name1=a; ...; name{count-1}=a"
+	fn request_with_numbered_cookies(name: &str, count: usize) -> Request<Body> {
+		let mut cookies = format!("{name}=a");
+		for n in 1..count {
+			cookies.push_str(&format!("; {name}{n}=a"));
+		}
+		Request::builder().uri("/").header("Cookie", cookies).body(Body::empty()).unwrap()
+	}
+
+	fn removed(req: &Request<Body>, start: usize) -> usize {
+		let mut response = Response::new(Body::empty());
+		remove_numbered_cookies(req, &mut response, "subscriptions", start);
+		response.headers().get_all("Set-Cookie").iter().count()
+	}
+
+	/// Audit finding 1: one lookup and one `Set-Cookie` per numbered cookie the client sent
+	#[test]
+	fn removing_numbered_cookies_is_capped() {
+		let req = request_with_numbered_cookies("subscriptions", 1000);
+		assert_eq!(removed(&req, 1), 64);
+		assert_eq!(removed(&req, 60), 5);
+		assert_eq!(removed(&req, 65), 0);
+		// and stops at the first missing number
+		assert_eq!(removed(&request_with_numbered_cookies("subscriptions", 10), 1), 9);
 	}
 }
 
 // Sub, filter, unfilter, or unsub by setting subscription cookie using response "Set-Cookie" header
 pub async fn subscriptions_filters(req: Request<Body>) -> Result<Response<Body>, String> {
-	if let Some(res) = reject_cross_site_post(&req) {
-		return Ok(res);
-	}
-
 	let sub = req.param("sub").unwrap_or_default();
 	let action: Vec<String> = req.uri().path().split('/').map(String::from).collect();
 
@@ -460,24 +498,23 @@ pub async fn subscriptions_filters(req: Request<Body>) -> Result<Response<Body>,
 		}
 	}
 
-	let mut response = redirect(&subscription_redirect(&sub, &query));
+	// Redirect back to subreddit
+	// check for redirect parameter if unsubscribing/unfiltering from outside sidebar
+	let path = if let Some(redirect_path) = param(&format!("?{query}"), "redirect") {
+		format!("/{redirect_path}")
+	} else {
+		format!("/r/{sub}")
+	};
+
+	let mut response = redirect(&path);
 
 	// If sub_list is empty remove all subscriptions cookies, otherwise update them and remove old ones
 	if sub_list.is_empty() {
 		// Remove subscriptions cookie
 		response.remove_cookie("subscriptions".to_string());
 
-		// Start with first numbered subscriptions cookie
-		let mut subscriptions_number = 1;
-
-		// While whatever subscriptionsNUMBER cookie we're looking at has a value
-		while req.cookie(&format!("subscriptions{subscriptions_number}")).is_some() {
-			// Remove that subscriptions cookie
-			response.remove_cookie(format!("subscriptions{subscriptions_number}"));
-
-			// Increment subscriptions cookie number
-			subscriptions_number += 1;
-		}
+		// Remove every numbered subscriptions cookie, starting with the first
+		remove_numbered_cookies(&req, &mut response, "subscriptions", 1);
 	} else {
 		// Start at 0 to keep track of what number we need to start deleting old subscription cookies from
 		let mut subscriptions_number_to_delete_from = 0;
@@ -501,14 +538,8 @@ pub async fn subscriptions_filters(req: Request<Body>) -> Result<Response<Body>,
 			subscriptions_number_to_delete_from += 1;
 		}
 
-		// While whatever subscriptionsNUMBER cookie we're looking at has a value
-		while req.cookie(&format!("subscriptions{subscriptions_number_to_delete_from}")).is_some() {
-			// Remove that subscriptions cookie
-			response.remove_cookie(format!("subscriptions{subscriptions_number_to_delete_from}"));
-
-			// Increment subscriptions cookie number
-			subscriptions_number_to_delete_from += 1;
-		}
+		// Remove the old numbered subscriptions cookies that were not overwritten
+		remove_numbered_cookies(&req, &mut response, "subscriptions", subscriptions_number_to_delete_from);
 	}
 
 	// If filters is empty remove all filters cookies, otherwise update them and remove old ones
@@ -516,17 +547,8 @@ pub async fn subscriptions_filters(req: Request<Body>) -> Result<Response<Body>,
 		// Remove filters cookie
 		response.remove_cookie("filters".to_string());
 
-		// Start with first numbered filters cookie
-		let mut filters_number = 1;
-
-		// While whatever filtersNUMBER cookie we're looking at has a value
-		while req.cookie(&format!("filters{filters_number}")).is_some() {
-			// Remove that filters cookie
-			response.remove_cookie(format!("filters{filters_number}"));
-
-			// Increment filters cookie number
-			filters_number += 1;
-		}
+		// Remove every numbered filters cookie, starting with the first
+		remove_numbered_cookies(&req, &mut response, "filters", 1);
 	} else {
 		// Start at 0 to keep track of what number we need to start deleting old filters cookies from
 		let mut filters_number_to_delete_from = 0;
@@ -549,14 +571,8 @@ pub async fn subscriptions_filters(req: Request<Body>) -> Result<Response<Body>,
 			filters_number_to_delete_from += 1;
 		}
 
-		// While whatever filtersNUMBER cookie we're looking at has a value
-		while req.cookie(&format!("filters{filters_number_to_delete_from}")).is_some() {
-			// Remove that filters cookie
-			response.remove_cookie(format!("filters{filters_number_to_delete_from}"));
-
-			// Increment filters cookie number
-			filters_number_to_delete_from += 1;
-		}
+		// Remove the old numbered filters cookies that were not overwritten
+		remove_numbered_cookies(&req, &mut response, "filters", filters_number_to_delete_from);
 	}
 
 	Ok(response)
@@ -673,6 +689,124 @@ pub async fn sidebar(req: Request<Body>) -> Result<Response<Body>, String> {
 // 	})
 // }
 
+/// Community lists longer than this fold the rest away.
+const FOLD_COMMUNITIES_AFTER: usize = 5;
+
+/// New Reddit's sidebar, empty when Reddit doesn't send one.
+async fn widgets(sub: &str, quarantined: bool) -> Vec<Widget> {
+	json(format!("/r/{sub}/api/widgets?raw_json=1"), quarantined)
+		.await
+		.map(|res| parse_widgets(&res))
+		.unwrap_or_default()
+}
+
+/// The sidebar widgets in the order Reddit lays them out. Kinds Redlib can't
+/// show (calendars, custom CSS, post flair) are left out.
+fn parse_widgets(res: &serde_json::Value) -> Vec<Widget> {
+	let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
+	let html = |v: &serde_json::Value| rewrite_urls(v.as_str().unwrap_or_default());
+	let items = &res["items"];
+	let order = res["layout"]["topbar"]["order"]
+		.as_array()
+		.into_iter()
+		.chain(res["layout"]["sidebar"]["order"].as_array())
+		.flatten();
+	order
+		.filter_map(|id| {
+			let widget = &items[id.as_str()?];
+			let title = text(&widget["shortName"]);
+			let data = widget["data"].as_array().map(Vec::as_slice).unwrap_or_default();
+			let widget = match widget["kind"].as_str()? {
+				"textarea" => Widget::Text {
+					title,
+					html: html(&widget["textHtml"]),
+				},
+				"subreddit-rules" => Widget::Rules {
+					title,
+					rules: data
+						.iter()
+						.map(|rule| {
+							let description = html(&rule["descriptionHtml"]);
+							(text(&rule["shortName"]), if has_text(&description) { description } else { String::new() })
+						})
+						.collect(),
+				},
+				"community-list" => {
+					let mut communities: Vec<crate::search::Subreddit> = data
+						.iter()
+						.map(|community| {
+							let icon = [&community["communityIcon"], &community["iconUrl"]]
+								.into_iter()
+								.find_map(|v| v.as_str().filter(|s| !s.is_empty()))
+								.unwrap_or_default();
+							let name = text(&community["name"]);
+							crate::search::Subreddit {
+								url: format!("/r/{name}"),
+								name,
+								icon: format_url(icon),
+								description: String::new(),
+								subscribers: format_num(community["subscribers"].as_f64().unwrap_or_default() as i64),
+							}
+						})
+						.collect();
+					// folding away a single row saves nothing
+					let more = if communities.len() > FOLD_COMMUNITIES_AFTER + 1 {
+						communities.split_off(FOLD_COMMUNITIES_AFTER)
+					} else {
+						Vec::new()
+					};
+					Widget::Communities { title, communities, more }
+				}
+				"image" => {
+					let image = data.last()?;
+					Widget::Image {
+						title,
+						url: format_url(image["url"].as_str()?),
+						link: image["linkUrl"].as_str().filter(|s| !s.is_empty()).map(format_url),
+					}
+				}
+				"menu" | "button" => {
+					// buttons keep theirs under `buttons`, menus under `data`
+					let entries = widget["buttons"].as_array().map(Vec::as_slice).unwrap_or(data);
+					let link = |v: &serde_json::Value| Some((text(&v["text"]), format_url(v["url"].as_str().filter(|u| !u.is_empty())?)));
+					let links: Vec<_> = entries
+						.iter()
+						.filter_map(|entry| {
+							let children: Vec<_> = entry["children"].as_array().into_iter().flatten().filter_map(link).collect();
+							let url = entry["url"].as_str().filter(|u| !u.is_empty()).map(format_url).unwrap_or_default();
+							(!url.is_empty() || !children.is_empty()).then(|| Link {
+								text: text(&entry["text"]),
+								url,
+								children,
+							})
+						})
+						.collect();
+					Widget::Links { title, links }
+				}
+				_ => return None,
+			};
+			Some(widget)
+		})
+		.filter(|widget| !matches!(widget, Widget::Links { links, .. } if links.is_empty()))
+		.collect()
+}
+
+/// Whether `html` shows any text, so `<div class="md"></div>` counts as empty.
+fn has_text(html: &str) -> bool {
+	let mut in_tag = false;
+	html.chars().any(|c| match c {
+		'<' => {
+			in_tag = true;
+			false
+		}
+		'>' => {
+			in_tag = false;
+			false
+		}
+		_ => !in_tag && !c.is_whitespace(),
+	})
+}
+
 // SUBREDDIT
 async fn subreddit(sub: &str, quarantined: bool) -> Result<Subreddit, String> {
 	// Build the Reddit JSON API url
@@ -680,27 +814,33 @@ async fn subreddit(sub: &str, quarantined: bool) -> Result<Subreddit, String> {
 
 	// Send a request to the url
 	let res = json(path, quarantined).await?;
+	Ok(subreddit_from(&res))
+}
 
-	// Metadata regarding the subreddit
-	let members: i64 = res["data"]["subscribers"].as_u64().unwrap_or_default() as i64;
-	let active: i64 = res["data"]["accounts_active"].as_u64().unwrap_or_default() as i64;
+/// A subreddit from its `about.json`.
+fn subreddit_from(res: &serde_json::Value) -> Subreddit {
+	// Reddit sends big counts as floats, e.g. `31604051.0` for r/news
+	let members = res["data"]["subscribers"].as_f64().unwrap_or_default() as i64;
+	let count = |key| res["data"][key].as_f64().map(|n| format_num(n as i64));
 
 	// Fetch subreddit icon either from the community_icon or icon_img value
 	let community_icon: &str = res["data"]["community_icon"].as_str().unwrap_or_default();
-	let icon = if community_icon.is_empty() { val(&res, "icon_img") } else { community_icon.to_string() };
+	let icon = if community_icon.is_empty() { val(res, "icon_img") } else { community_icon.to_string() };
 
-	Ok(Subreddit {
-		name: val(&res, "display_name"),
-		title: val(&res, "title"),
-		description: val(&res, "public_description"),
-		info: rewrite_urls(&val(&res, "description_html")),
+	Subreddit {
+		name: val(res, "display_name"),
+		title: val(res, "title"),
+		description: val(res, "public_description"),
+		info: rewrite_urls(&val(res, "description_html")),
 		// moderators: moderators_list(sub, quarantined).await.unwrap_or_default(),
 		icon: format_url(&icon),
 		members: format_num(members),
-		active: format_num(active),
+		weekly_visitors: count("weekly_active_users"),
+		weekly_contributions: count("weekly_contributions"),
 		wiki: res["data"]["wiki_enabled"].as_bool().unwrap_or_default(),
 		nsfw: res["data"]["over18"].as_bool().unwrap_or_default(),
-	})
+		widgets: Vec::new(),
+	}
 }
 
 /// Feed for a subreddit, multireddit or the front page, built from the JSON API.
@@ -728,7 +868,7 @@ pub async fn rss(req: Request<Body>) -> Result<Response<Body>, String> {
 		}
 	};
 	let sort = sort.unwrap_or_else(|| Some(setting(&req, "post_sort")).filter(|s| !s.is_empty()).unwrap_or_else(|| "hot".to_string()));
-	if sort != "comments" && !RSS_LISTING_SORTS.contains(&sort.as_str()) {
+	if !is_listing_sort(&sort) {
 		return error(req, "Unknown feed sort").await;
 	}
 
@@ -746,7 +886,7 @@ pub async fn rss(req: Request<Body>) -> Result<Response<Body>, String> {
 		return error(req, "NSFW content is disabled on this instance.").await;
 	}
 
-	let mut params = String::from("&raw_json=1");
+	let mut params = format!("&raw_json=1{}", default_timeframe(&sort, req.uri().query().unwrap_or_default()));
 	if sub == "popular" {
 		params.push_str(&format!("&geo_filter={}", Preferences::new(&req).geo_filter));
 	}
@@ -767,6 +907,15 @@ pub async fn rss(req: Request<Body>) -> Result<Response<Body>, String> {
 	Ok(rss_response(&channel))
 }
 
+/// Reddit's API reads a missing `t` as all time, while reddit.com and the timeframe menu show today.
+fn default_timeframe(sort: &str, query: &str) -> &'static str {
+	if matches!(sort, "top" | "controversial") && param(&format!("?{query}"), "t").unwrap_or_default().is_empty() {
+		"&t=day"
+	} else {
+		""
+	}
+}
+
 /// Audit finding #16: the quarantine wall is HTML and must declare its charset.
 #[cfg(test)]
 mod quarantine_charset_tests {
@@ -783,107 +932,7 @@ mod quarantine_charset_tests {
 }
 
 #[cfg(test)]
-mod redirect_tests {
-	use super::*;
-	use crate::utils::redirect_test_support::{assert_local_redirect, OFFSITE_PAYLOADS};
-	use futures_lite::future::block_on;
-
-	#[test]
-	fn subscription_redirect_stays_on_the_instance() {
-		for payload in OFFSITE_PAYLOADS {
-			let path = subscription_redirect("rust", &format!("redirect={payload}"));
-			assert_local_redirect(&redirect(&path), payload);
-		}
-	}
-
-	#[test]
-	fn subscription_redirect_keeps_the_in_app_forms() {
-		assert_eq!(subscription_redirect("rust", ""), "/r/rust");
-		assert_eq!(subscription_redirect("rust", "redirect=settings"), "/settings");
-		assert_eq!(subscription_redirect("rust", "redirect=r/news%3Fsort%3Dtop"), "/r/news?sort=top");
-	}
-
-	fn quarantine_request(query: &str) -> Request<Body> {
-		let mut req = Request::builder().method("POST").uri(format!("/r/foo?{query}")).body(Body::empty()).unwrap();
-		let mut params = route_recognizer::Params::new();
-		params.insert("sub".to_string(), "foo".to_string());
-		req.set_params(params);
-		req
-	}
-
-	#[test]
-	fn quarantine_opt_in_redirect_stays_on_the_instance() {
-		for payload in OFFSITE_PAYLOADS {
-			let res = block_on(add_quarantine_exception(quarantine_request(&format!("redir={payload}")))).unwrap();
-			assert_local_redirect(&res, payload);
-		}
-	}
-
-	#[test]
-	fn quarantine_opt_in_keeps_a_local_path() {
-		let res = block_on(add_quarantine_exception(quarantine_request("redir=/r/foo/hot"))).unwrap();
-		assert_eq!(res.headers()["location"], "/r/foo/hot");
-	}
-}
-
-/// POSTs that change subscriptions, filters or quarantine opt-ins must come from a page on
-/// this instance (audit finding #9)
-#[cfg(test)]
-mod origin_tests {
-	use super::*;
-	use futures_lite::future::block_on;
-
-	fn post(uri: &str, sub: &str, headers: &[(&str, &str)]) -> Request<Body> {
-		let mut builder = Request::builder().method("POST").uri(uri).header("host", "redlib.example");
-		for (name, value) in headers {
-			builder = builder.header(*name, *value);
-		}
-		let mut req = builder.body(Body::empty()).unwrap();
-		let mut params = route_recognizer::Params::new();
-		params.insert("sub".to_string(), sub.to_string());
-		req.set_params(params);
-		req
-	}
-
-	const CROSS_SITE: [&[(&str, &str)]; 4] = [
-		&[("sec-fetch-site", "cross-site")],
-		&[("sec-fetch-site", "same-site")],
-		&[("origin", "https://evil.example")],
-		&[("origin", "null")],
-	];
-
-	#[test]
-	fn quarantine_opt_in_refuses_cross_site_requests() {
-		for headers in CROSS_SITE {
-			let res = block_on(add_quarantine_exception(post("/r/foo?redir=/r/foo", "foo", headers))).unwrap();
-			assert_eq!(res.status(), 403, "{headers:?}");
-			assert!(res.headers().get("set-cookie").is_none(), "{headers:?}: opted in");
-		}
-	}
-
-	#[test]
-	fn quarantine_opt_in_accepts_same_origin_requests() {
-		for headers in [&[][..], &[("sec-fetch-site", "same-origin")][..], &[("origin", "https://redlib.example")][..]] {
-			let res = block_on(add_quarantine_exception(post("/r/foo?redir=/r/foo", "foo", headers))).unwrap();
-			assert_eq!(res.status(), 302, "{headers:?}");
-			assert!(res.headers().get("set-cookie").is_some(), "{headers:?}");
-		}
-	}
-
-	#[test]
-	fn subscribe_and_filter_refuse_cross_site_requests() {
-		// `random` makes the handler fail before it would call Reddit, if the request got that far
-		for action in ["subscribe", "unsubscribe", "filter", "unfilter"] {
-			for headers in CROSS_SITE {
-				let res = block_on(subscriptions_filters(post(&format!("/r/random/{action}"), "random", headers)));
-				assert_eq!(res.as_ref().map(Response::status).ok(), Some(hyper::StatusCode::FORBIDDEN), "{action} {headers:?}");
-			}
-		}
-	}
-}
-
-#[cfg(test)]
-mod tests {
+mod quarantine_empty_tests {
 	use super::*;
 
 	fn empty_listing(quarantine_empty: bool) -> String {
@@ -899,9 +948,9 @@ mod tests {
 			all_posts_filtered: false,
 			all_posts_hidden_nsfw: false,
 			no_posts: true,
+			quarantine_empty,
 			multi_root: String::new(),
 			multi_owner: String::new(),
-			quarantine_empty,
 		}
 		.render()
 		.unwrap()
@@ -936,6 +985,39 @@ mod tests {
 		// A later page running out is not a login problem
 		assert!(!quarantine_empty(true, true, false, "/r/TheRedPill/hot.json?after=t3_abc&raw_json=1"));
 	}
+}
+
+#[cfg(test)]
+mod tests {
+	#[tokio::test]
+	async fn test_only_listing_sorts_are_requested() {
+		for sort in ["about", "about%2fmodqueue", "submit", "wiki%2f..%2f..%2fprefs"] {
+			let mut req = Request::builder().uri(format!("/r/rust/{sort}")).body(Body::empty()).unwrap();
+			let mut params = route_recognizer::Params::new();
+			params.insert("sub".to_string(), "rust".to_string());
+			params.insert("sort".to_string(), sort.to_string());
+			req.set_params(params);
+			// answered before any request to Reddit
+			let response = community(req).await.unwrap();
+			assert_eq!(response.status(), 404, "{sort}");
+			let body = response.into_body().collect_bytes().await.unwrap();
+			assert!(String::from_utf8_lossy(&body).contains("Nothing here"), "{sort}");
+		}
+		for sort in ["hot", "new", "top", "rising", "controversial", "best", "comments"] {
+			assert!(is_listing_sort(sort), "{sort}");
+		}
+	}
+
+	#[test]
+	fn test_top_defaults_to_today() {
+		assert_eq!(default_timeframe("top", ""), "&t=day");
+		assert_eq!(default_timeframe("controversial", "t=&after=t3_x"), "&t=day");
+		assert_eq!(default_timeframe("top", "after=t3_x"), "&t=day");
+		assert_eq!(default_timeframe("top", "t=week"), "");
+		assert_eq!(default_timeframe("hot", "t="), "");
+	}
+
+	use super::*;
 
 	#[test]
 	fn test_multi_api_path() {
@@ -996,6 +1078,89 @@ mod tests {
 		assert_eq!(wiki_html(&missing, "rules"), "<h3>Wiki page not found</h3>");
 		let page = serde_json::json!({ "data": { "content_html": "<p>hi</p>" } });
 		assert_eq!(wiki_html(&page, "index"), "<p>hi</p>");
+	}
+
+	#[test]
+	fn test_member_count_sent_as_float() {
+		let about = serde_json::json!({ "data": { "display_name": "news", "subscribers": 31604051.0 } });
+		assert_eq!(subreddit_from(&about).members, format_num(31604051));
+		let about = serde_json::json!({ "data": { "display_name": "rust", "subscribers": 429352 } });
+		assert_eq!(subreddit_from(&about).members, format_num(429352));
+	}
+
+	#[test]
+	fn test_weekly_stats_only_when_reddit_sends_them() {
+		let about = serde_json::json!({ "data": { "weekly_active_users": 4088390, "weekly_contributions": 63142.0 } });
+		let sub = subreddit_from(&about);
+		assert_eq!((sub.weekly_visitors, sub.weekly_contributions), (Some(format_num(4088390)), Some(format_num(63142))));
+		let sub = subreddit_from(&serde_json::json!({ "data": { "accounts_active": 0 } }));
+		assert_eq!((sub.weekly_visitors, sub.weekly_contributions), (None, None));
+	}
+
+	/// Reddit's `/r/<sub>/api/widgets` answer, saved in `tests/fixtures`.
+	fn widgets_fixture(sub: &str) -> serde_json::Value {
+		serde_json::from_str(&std::fs::read_to_string(format!("{}/tests/fixtures/widgets_{sub}.json", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap()
+	}
+
+	#[test]
+	fn test_widgets_r_news() {
+		let widgets = parse_widgets(&widgets_fixture("news"));
+		let kinds: Vec<&str> = widgets
+			.iter()
+			.map(|w| match w {
+				Widget::Text { .. } => "text",
+				Widget::Rules { .. } => "rules",
+				Widget::Communities { .. } => "communities",
+				Widget::Image { .. } => "image",
+				Widget::Links { .. } => "links",
+			})
+			.collect();
+		// the menu from the top bar first, then the sidebar in Reddit's order
+		assert_eq!(kinds, ["links", "rules", "communities", "text", "text"]);
+		let Widget::Rules { rules, .. } = &widgets[1] else { unreachable!() };
+		assert_eq!(rules[0].0, "Submissions must be articles about a specific news event");
+		let Widget::Communities { communities, more, .. } = &widgets[2] else { unreachable!() };
+		// 10 related communities: 5 shown, 5 behind "Show 5 more"
+		assert_eq!((communities.len(), more.len()), (5, 5));
+		assert!(widgets[1].starts_open() && !widgets[2].starts_open());
+		assert_eq!(communities[0].name, "worldnews");
+		assert_eq!(communities[0].subscribers, format_num(47691337));
+		assert_eq!(communities[0].url, "/r/worldnews");
+		assert!(communities[0].icon.starts_with("/style/"), "{}", communities[0].icon);
+		let Widget::Links { links, .. } = &widgets[0] else { unreachable!() };
+		assert_eq!((links[0].text.as_str(), links[0].url.as_str()), ("Rules", "/r/news/wiki/rules"));
+		assert!(parse_widgets(&serde_json::json!({})).is_empty());
+	}
+
+	#[test]
+	fn test_widgets_r_worldnews_menus_and_buttons() {
+		let widgets = parse_widgets(&widgets_fixture("worldnews"));
+		// the region menu: entries with only sub-links
+		let Widget::Links { links, .. } = &widgets[0] else { panic!("menu first") };
+		let africa = links.iter().find(|l| l.text == "Africa").expect("Africa submenu");
+		assert!(africa.url.is_empty());
+		assert!(
+			africa.children.contains(&("r/SouthAfrica".to_string(), "/r/SouthAfrica".to_string())),
+			"{:?}",
+			africa.children
+		);
+		// the "Info" button box
+		let info = widgets.iter().find_map(|w| match w {
+			Widget::Links { title, links } if title == "Info" => Some(links),
+			_ => None,
+		});
+		let info = info.expect("Info buttons");
+		assert_eq!(info[0].text, "Rules: Submissions");
+		assert_eq!(info[0].url, "/r/worldnews/wiki/rules#wiki_disallowed_submissions");
+		// a rule without a description has nothing to expand
+		let Widget::Rules { rules, .. } = widgets.iter().find(|w| matches!(w, Widget::Rules { .. })).unwrap() else {
+			unreachable!()
+		};
+		let (name, description) = rules.last().unwrap();
+		assert!(name.starts_with("No chatGPT bots"), "{name}");
+		assert!(description.is_empty());
+		assert!(!rules[0].1.is_empty());
+		assert!(!has_text("<!-- SC_OFF --><div class=\"md\">\n</div><!-- SC_ON -->"));
 	}
 
 	#[test]

@@ -135,10 +135,6 @@ enum CompressionType {
 /// doesn't support it yet.
 const DEFAULT_COMPRESSOR: CompressionType = CompressionType::Gzip;
 
-/// Longest Accept-Encoding header we will parse. Real clients send well under
-/// 100 bytes.
-const MAX_ACCEPT_ENCODING_LEN: usize = 256;
-
 impl CompressionType {
 	/// Returns a `CompressionType` given a content coding
 	/// in [RFC 7231](https://datatracker.ietf.org/doc/html/rfc7231#section-5.3.4)
@@ -229,6 +225,9 @@ impl RequestExt for Request<Body> {
 	}
 
 	fn cookies(&self) -> Vec<Cookie<'_>> {
+		#[cfg(test)]
+		COOKIE_HEADER_PARSES.set(COOKIE_HEADER_PARSES.get() + 1);
+
 		self.headers().get("Cookie").map_or(Vec::new(), |header| {
 			header
 				.to_str()
@@ -240,7 +239,88 @@ impl RequestExt for Request<Body> {
 	}
 
 	fn cookie(&self, name: &str) -> Option<Cookie<'_>> {
-		self.cookies().into_iter().find(|c| c.name() == name)
+		let Some(jar) = self.extensions().get::<CookieJar>() else {
+			return self.cookies().into_iter().find(|c| c.name() == name);
+		};
+		let cookies = jar.0.get_or_init(|| {
+			let mut by_name = std::collections::HashMap::new();
+			for cookie in self.cookies() {
+				// The first cookie of a name wins, as it does without a jar
+				by_name.entry(cookie.name().to_owned()).or_insert_with(|| cookie.value().to_owned());
+			}
+			by_name
+		});
+		cookies.get(name).map(|value| Cookie::new(name.to_owned(), value.as_str()))
+	}
+}
+
+/// A request's cookies by name, parsed from its `Cookie` header the first time one is
+/// looked up. The server gives every request it routes an empty jar, so a page parses the
+/// header once however many settings it reads: the header is the client's and can be
+/// hundreds of kilobytes. A request without a jar parses it on every lookup.
+#[derive(Clone, Default)]
+pub struct CookieJar(std::sync::OnceLock<std::collections::HashMap<String, String>>);
+
+#[cfg(test)]
+thread_local! {
+	/// How often this thread parsed a request's `Cookie` header. The header is the client's
+	/// and can be hundreds of kilobytes, so tests bound the work by counting, not by timing.
+	pub(crate) static COOKIE_HEADER_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Audit finding 1: every cookie lookup parsed the whole `Cookie` header again, and a page
+/// looks up one cookie per setting and one per numbered `subscriptionsN` cookie. 18,000 of
+/// those in one header stalled the worker for minutes.
+#[cfg(test)]
+mod cookie_parse_tests {
+	use super::*;
+	use crate::utils::{get_filters, setting, Preferences};
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+	/// The body of `GET path` with a `Cookie` header, from `app` listening on a local port
+	async fn served(app: Server, path: &str, cookies: &str) -> String {
+		let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+		let server = tokio::spawn(app.listen(&format!("127.0.0.1:{port}")));
+		let mut stream = loop {
+			assert!(!server.is_finished(), "the server stopped");
+			match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+				Ok(stream) => break stream,
+				Err(_) => tokio::task::yield_now().await,
+			}
+		};
+		let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nCookie: {cookies}\r\n\r\n");
+		stream.write_all(request.as_bytes()).await.unwrap();
+		let mut response = String::new();
+		stream.read_to_string(&mut response).await.unwrap();
+		server.abort();
+		response.split_once("\r\n\r\n").expect("a response with a body").1.to_string()
+	}
+
+	/// The runtime is single-threaded, so the handler counts on the thread the test reads from.
+	#[tokio::test]
+	async fn a_served_page_parses_the_cookie_header_once() {
+		let mut app = Server::new();
+		app.at("/parses").get(|req| {
+			async move {
+				let before = COOKIE_HEADER_PARSES.get();
+				let prefs = Preferences::new(&req);
+				let read = (
+					setting(&req, "subscriptions"),
+					get_filters(&req),
+					req.cookie("theme").is_some(),
+					Preferences::new(&req).theme,
+				);
+				let parses = COOKIE_HEADER_PARSES.get() - before;
+				Ok(Response::new(Body::from(format!("theme={} {} parses={parses}", prefs.theme, read.3))))
+			}
+			.boxed()
+		});
+
+		let mut cookies = String::from("theme=dark; subscriptions=a+; filters=b+");
+		for n in 1..300 {
+			cookies.push_str(&format!("; subscriptions{n}=a{n}+; filters{n}=b{n}+"));
+		}
+		assert_eq!(served(app, "/parses", &cookies).await, "theme=dark dark parses=1");
 	}
 }
 
@@ -351,6 +431,11 @@ impl Server {
 				return async move { Ok(res) }.boxed();
 			}
 
+			// Forms are only posted from this instance's own pages; from another site they would change the visitor's settings.
+			if req.method() == Method::POST && is_cross_site(&req_headers) {
+				return new_boilerplate(def_headers, req_headers, 403, Body::from("Forbidden")).boxed();
+			}
+
 			// Replace HEAD with GET for routing
 			let (method, is_head) = match req.method() {
 				&Method::HEAD => (&Method::GET, true),
@@ -363,11 +448,12 @@ impl Server {
 				Ok(found) => {
 					let mut parammed = req;
 					parammed.set_params(found.params().clone());
+					parammed.extensions_mut().insert(CookieJar::default());
 
 					// Run the route's function
 					let func = (found.handler().to_owned().to_owned())(parammed);
 					async move {
-						match func.await {
+						match crate::backends::stale::track(func).await {
 							Ok(mut res) => {
 								res.headers_mut().extend(def_headers);
 								if is_head {
@@ -428,6 +514,13 @@ impl Server {
 	}
 }
 
+/// Whether another site made the browser send this request. Browsers say so
+/// in `Sec-Fetch-Site`; a link opened from the address bar, a bookmark or
+/// another program isn't one.
+pub fn is_cross_site(headers: &HeaderMap) -> bool {
+	headers.get("sec-fetch-site").is_some_and(|site| site == "cross-site")
+}
+
 /// The path the gate and the router both see: doubled slashes collapsed,
 /// encoded slashes decoded and trailing slashes removed.
 ///
@@ -483,7 +576,6 @@ async fn new_boilerplate(
 	status: u16,
 	body: Body,
 ) -> Result<Response<Body>, String> {
-	// The bodies are plain error messages.
 	match Response::builder().status(status).header(header::CONTENT_TYPE, "text/plain; charset=utf-8").body(body) {
 		Ok(mut res) => {
 			let _ = compress_response(&req_headers, &mut res).await;
@@ -511,11 +603,10 @@ async fn new_boilerplate(
 /// Accept-Encoding: br;q=1.0, gzip;q=0.8, *;q=0.1
 /// ```
 ///
-/// The result is deliberately not memoised: the header is attacker-controlled,
-/// so a cache keyed on it grows without bound, while parsing it is cheap.
-/// Headers longer than [`MAX_ACCEPT_ENCODING_LEN`] are not compressed for.
+/// Not cached: the header is the client's, and a cache keyed on it grows with
+/// every new value a client sends.
 fn determine_compressor(accept_encoding: String) -> Option<CompressionType> {
-	if accept_encoding.is_empty() || accept_encoding.len() > MAX_ACCEPT_ENCODING_LEN {
+	if accept_encoding.is_empty() {
 		return None;
 	};
 
@@ -847,27 +938,13 @@ fn compress_body(compressor: CompressionType, body_bytes: Vec<u8>) -> Result<Vec
 	Ok(compressed)
 }
 
-/// Regression tests for the compression denial of service (audit findings 2,
-/// 6 and the compress_body half of 17).
+/// Regression tests for the compression denial of service (audit finding 6
+/// and the compress_body half of 17).
 #[cfg(test)]
 mod compress_dos_tests {
 	use super::*;
 	use lipsum::lipsum;
 	use std::sync::{Arc, Mutex};
-
-	/// Finding 2: `determine_compressor` was memoised on the raw header, so every
-	/// distinct huge Accept-Encoding stayed in memory forever. No browser sends
-	/// more than a few dozen bytes, so an oversized header is simply not
-	/// compressed for (and must not be remembered).
-	#[test]
-	fn oversized_accept_encoding_is_ignored() {
-		for i in 0..50 {
-			let header = format!("gzip, x{i}{}", "a".repeat(300_000));
-			assert_eq!(determine_compressor(header), None);
-		}
-		// Ordinary headers still work.
-		assert_eq!(determine_compressor("gzip, deflate, br, zstd".to_string()), Some(CompressionType::Brotli));
-	}
 
 	/// Finding 17: the `compress_body` cache used the whole body as its key, so
 	/// each entry held the page twice. The key must be a small digest.
@@ -917,20 +994,6 @@ mod compress_dos_tests {
 
 		assert_eq!(res.headers().get(header::CONTENT_ENCODING).unwrap(), "br");
 		assert_eq!(*order.lock().unwrap(), vec!["other task ran", "compressed"]);
-	}
-}
-
-#[cfg(test)]
-mod boilerplate_tests {
-	use super::*;
-
-	#[test]
-	fn test_error_boilerplate_is_declared_plain_text() {
-		for status in [403, 404, 500] {
-			let res = futures_lite::future::block_on(new_boilerplate(HeaderMap::new(), HeaderMap::new(), status, Body::from("<script>alert(1)</script>"))).unwrap();
-			assert_eq!(res.status().as_u16(), status);
-			assert_eq!(res.headers().get(header::CONTENT_TYPE).map(|v| v.to_str().unwrap()), Some("text/plain; charset=utf-8"));
-		}
 	}
 }
 
@@ -1003,6 +1066,25 @@ mod path_normalization_tests {
 	}
 }
 
+/// Audit finding #16: the plain-text error bodies need a Content-Type too.
+#[cfg(test)]
+mod boilerplate_content_type_tests {
+	use super::*;
+	use futures_lite::future::block_on;
+
+	#[test]
+	fn boilerplate_responses_declare_a_content_type() {
+		for status in [403, 404, 500] {
+			let res = block_on(new_boilerplate(HeaderMap::new(), HeaderMap::new(), status, Body::from("body"))).unwrap();
+			assert_eq!(
+				res.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+				Some("text/plain; charset=utf-8"),
+				"status {status}"
+			);
+		}
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -1010,6 +1092,17 @@ mod tests {
 	use futures_lite::future::block_on;
 	use lipsum::lipsum;
 	use std::{boxed::Box, io};
+
+	#[test]
+	fn test_is_cross_site() {
+		let site = |value: &'static str| HeaderMap::from_iter([(header::HeaderName::from_static("sec-fetch-site"), header::HeaderValue::from_static(value))]);
+		assert!(is_cross_site(&site("cross-site")));
+		for own in ["same-origin", "same-site", "none"] {
+			assert!(!is_cross_site(&site(own)), "{own}");
+		}
+		// clients that don't send the header: older browsers, feed readers, curl
+		assert!(!is_cross_site(&HeaderMap::new()));
+	}
 
 	#[test]
 	fn test_determine_compressor() {

@@ -41,6 +41,7 @@ pub async fn instance_info(req: Request<Body>) -> Result<Response<Body>, String>
 				detail: String::new(),
 				reddit_url: String::new(),
 				blocked: false,
+				subreddits: Vec::new(),
 				prefs: Preferences::new(&req),
 				url: req.uri().to_string(),
 			}
@@ -126,7 +127,6 @@ const PUBLIC_CONFIG_KEYS: &[&str] = &[
 	"REDLIB_ENABLE_SCRAPE_FALLBACK",
 	"REDLIB_ENABLE_GQL",
 	"REDLIB_SCRAPE_COMMENT_PREFETCH",
-	"REDLIB_GQL_FEED_REQUESTS",
 	"REDLIB_FULL_URL",
 	"REDLIB_DEFAULT_REMOVE_DEFAULT_FEEDS",
 	"REDLIB_SOURCE_URL",
@@ -134,6 +134,12 @@ const PUBLIC_CONFIG_KEYS: &[&str] = &[
 	"REDLIB_DEFAULT_CLEAN_URLS",
 	"REDLIB_DEFAULT_POSTS_PER_PAGE",
 	"REDLIB_DEFAULT_MAX_COMMENT_THREAD_DEPTH",
+	"REDLIB_DEFAULT_MORE_REPLIES_NEW_PAGE",
+	"REDLIB_DEFAULT_LIGHT_THEME",
+	"REDLIB_DEFAULT_DARK_THEME",
+	"REDLIB_DEFAULT_SHARE_LINK",
+	"REDLIB_STALE_CACHE_MB",
+	"REDLIB_STALE_CACHE_MAX_AGE",
 	"REDLIB_ENDPOINTS",
 	"REDLIB_ENDPOINTS_POST",
 	"REDLIB_ENDPOINTS_COMMENTS",
@@ -166,7 +172,7 @@ impl InstanceInfo {
 	pub fn new() -> Self {
 		Self {
 			package_name: env!("CARGO_PKG_NAME").to_string(),
-			crate_version: env!("CARGO_PKG_VERSION").to_string(),
+			crate_version: env!("REDLIB_VERSION").to_string(),
 			git_commit: env!("GIT_HASH").to_string(),
 			deploy_date: OffsetDateTime::now_local()
 				.unwrap_or_else(|_| OffsetDateTime::now_utc())
@@ -197,9 +203,11 @@ impl InstanceInfo {
 			short = crate::utils::short_git_hash()
 		);
 		let source_link = format!("<a href=\"{source}\">{source}</a>");
+		let version = format!("<a href=\"{}\">{}</a>", crate::utils::version_url(), crate::utils::version());
 		container.add_table(
 			Table::from([
 				["Package name", &self.package_name],
+				["Version", &version],
 				["Source", &source_link],
 				["Git commit", &commit],
 				["Deploy date", &self.deploy_date],
@@ -213,7 +221,6 @@ impl InstanceInfo {
 				["Scrape fallback enabled", &effective(&self.config.enable_scrape_fallback, "on")],
 				["GraphQL fallback enabled", &effective(&self.config.enable_gql, "on")],
 				["Scrape comment prefetch", &effective(&self.config.scrape_comment_prefetch, "0")],
-				["GraphQL feed requests", &effective(&self.config.gql_feed_requests, "2")],
 				["Full URL", &effective(&self.config.full_url, "none")],
 				["Remove default feeds", &effective(&self.config.default_remove_default_feeds, "off")],
 				["OIDC login", &effective(&self.config.oidc_enabled, "off")],
@@ -230,6 +237,8 @@ impl InstanceInfo {
 				["Hide awards", &effective(&self.config.default_hide_awards, "off")],
 				["Hide score", &effective(&self.config.default_hide_score, "off")],
 				["Theme", &effective(&self.config.default_theme, "system")],
+				["Light theme", &effective(&self.config.default_light_theme, "default")],
+				["Dark theme", &effective(&self.config.default_dark_theme, "default")],
 				["Front page", &effective(&self.config.default_front_page, "default")],
 				["Layout", &effective(&self.config.default_layout, "card")],
 				["Wide", &effective(&self.config.default_wide, "off")],
@@ -242,10 +251,15 @@ impl InstanceInfo {
 				["Hide HLS notification", &effective(&self.config.default_hide_hls_notification, "off")],
 				["Subscriptions", &effective(&self.config.default_subscriptions, "none")],
 				["Filters", &effective(&self.config.default_filters, "none")],
-				["Geo filter", &effective(&self.config.default_geo_filter, "GLOBAL")],
+				["r/Popular region", &effective(&self.config.default_geo_filter, "GLOBAL")],
 				["Clean URLs", &effective(&self.config.default_clean_urls, "off")],
 				["Posts per page", &effective(&self.config.default_posts_per_page, "25")],
 				["Max comment thread depth", &effective(&self.config.default_max_comment_thread_depth, "0")],
+				["Always open replies in thread view", &effective(&self.config.default_more_replies_new_page, "off")],
+				[
+					"Share link",
+					&effective(&self.config.default_share_link, &crate::utils::share_base("", None, self.config.full_url.as_deref())),
+				],
 			])
 			.with_header_row(["Default preferences"]),
 		);
@@ -262,11 +276,11 @@ fn effective(value: &Option<String>, default: &str) -> String {
 
 #[derive(Template)]
 #[template(path = "message.html")]
-struct MessageTemplate {
-	title: String,
-	body: String,
-	prefs: Preferences,
-	url: String,
+pub(crate) struct MessageTemplate {
+	pub(crate) title: String,
+	pub(crate) body: String,
+	pub(crate) prefs: Preferences,
+	pub(crate) url: String,
 }
 
 #[cfg(test)]

@@ -13,10 +13,9 @@ pub mod gql;
 mod json;
 #[cfg(test)]
 mod live_tests;
-#[cfg(feature = "obscura")]
-pub mod obscura;
 mod score;
 pub mod scraped;
+pub mod stale;
 
 use crate::byte_cache::{value_size, ByteCache};
 use crate::cache_key;
@@ -66,14 +65,7 @@ pub trait Backend: Sync {
 pub type Fetch<'a> = Pin<Box<dyn Future<Output = Result<Value, Failure>> + Send + 'a>>;
 
 /// Every backend this build has.
-static BACKENDS: &[&dyn Backend] = &[
-	#[cfg(feature = "obscura")]
-	&obscura::ObscuraCookiedJson,
-	&json::Json,
-	&gql::Gql,
-	&cookied_json::CookiedJson,
-	&scraped::Scraped,
-];
+static BACKENDS: &[&dyn Backend] = &[&json::Json, &gql::Gql, &cookied_json::CookiedJson, &scraped::Scraped];
 
 /// The kinds of Reddit data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,7 +79,7 @@ pub enum Kind {
 	/// profile, Reddit still serves those to the anonymous JSON API, and
 	/// GraphQL has no query for them, so they need the JSON-first order.
 	Listing,
-	/// r/all, which Reddit retired; JSON still serves it as `r/all+`.
+	/// r/all, which Reddit retired; JSON still serves it as `r/all%2B`.
 	All,
 	/// Subreddit info (`/r/<sub>/about`).
 	Subreddit,
@@ -118,13 +110,14 @@ impl Kind {
 	/// always blocked for comments, so it goes last there.
 	fn default_order(self) -> &'static str {
 		match self {
-			Self::Post | Self::Subreddit | Self::Search => "gql, json, cookied-json, obscura-cookied-json",
-			// Reddit answers anonymous user JSON with 403 whatever the client
-			Self::User => "gql, cookied-json, obscura-cookied-json",
-			Self::Comments => "gql, cookied-json, obscura-cookied-json, scraped, json",
-			Self::Listing => "json, gql, cookied-json, obscura-cookied-json",
-			Self::All => "json, gql, cookied-json, obscura-cookied-json",
-			Self::Wiki | Self::Duplicates => "json, cookied-json, obscura-cookied-json",
+			Self::Post | Self::Subreddit | Self::Search => "gql, json, cookied-json",
+			// Reddit answers anonymous user and wiki JSON with 403 whatever the client
+			Self::User | Self::Wiki => "gql, cookied-json",
+			Self::Comments => "gql, cookied-json, scraped, json",
+			// Only `scraped` serves the sorts Reddit refuses to the JSON API for combined feeds
+			Self::Listing => "json, gql, scraped, cookied-json",
+			Self::All => "json, cookied-json",
+			Self::Duplicates => "json, cookied-json",
 		}
 	}
 
@@ -143,11 +136,22 @@ impl Kind {
 	}
 
 	/// The JSON API path for `path`: Reddit answers `/r/all` with 403 but
-	/// still serves the same feed as the "multireddit" `/r/all+`.
+	/// still serves the same feed as the "multireddit" `/r/all%2B`. A bare `+`
+	/// reads as a space and gets a fixed copy of r/popular's first page.
 	pub fn json_path(path: &str) -> std::borrow::Cow<'_, str> {
 		match path.strip_prefix("/r/all") {
-			Some(rest) if Self::of(path) == Self::All => format!("/r/all+{rest}").into(),
+			Some(rest) if Self::of(path) == Self::All => format!("/r/all%2B{rest}").into(),
 			_ => path.into(),
+		}
+	}
+
+	/// [`Self::json_path`] for logged-out clients: Reddit serves them the
+	/// site-wide new and rising feeds at `/new` and `/rising` and refuses
+	/// `/r/all%2B/new`. With a session those paths are the account's home feed.
+	pub fn anonymous_json_path(path: &str) -> std::borrow::Cow<'_, str> {
+		match path.strip_prefix("/r/all") {
+			Some(rest) if matches!(rest.split(['.', '?']).next(), Some("/new" | "/rising")) => rest.into(),
+			_ => Self::json_path(path),
 		}
 	}
 
@@ -164,7 +168,7 @@ impl Kind {
 			["user" | "u", ..] => Self::User,
 			["search", ..] | ["subreddits" | "users", "search", ..] | ["r", _, "search", ..] => Self::Search,
 			["r", _, "wiki", ..] | ["wiki", ..] => Self::Wiki,
-			["r", _, "about", ..] => Self::Subreddit,
+			["r", _, "about", ..] | ["r", _, "api", "widgets"] => Self::Subreddit,
 			["r", "all", ..] => Self::All,
 			_ => Self::Listing,
 		}
@@ -303,80 +307,13 @@ fn cursor_owner(path: &str) -> Option<&'static str> {
 	})
 }
 
-/// What `fetch` answers for a page that only exists for a logged-in account.
-pub const ACCOUNT_ONLY_ERROR: &str = "Reddit only shows this page to the account it belongs to, and Redlib never signs in as a visitor.";
-
-/// The user pages Reddit shows to everyone.
-const PUBLIC_USER_LISTINGS: [&str; 5] = ["about", "overview", "submitted", "comments", "gilded"];
-
-/// The decoded, lowercased segments of the route of a JSON API path, as the
-/// servers behind the backends see them.
-fn route_segments(path: &str) -> Vec<String> {
-	let route = path.split('?').next().unwrap_or_default().trim_end_matches(".json");
-	route
-		.split('/')
-		.filter(|segment| !segment.is_empty())
-		.map(|segment| percent_encoding::percent_decode_str(segment).decode_utf8_lossy().to_lowercase())
-		.collect()
-}
-
-/// A subreddit or user name without the extension Reddit strips from it
-/// (`.api`, `.json-html`, ...), since their names never contain a `.`.
-fn name_of(segment: &str) -> &str {
-	segment.split('.').next().unwrap_or_default()
-}
-
-/// Whether a client or server may rewrite the path around `c`, so the path
-/// can't be judged by how it reads.
-fn is_rewritable(c: char) -> bool {
-	c == '#' || c == '\\' || c.is_whitespace() || c.is_control()
-}
-
-/// Whether `path` is a page that belongs to a logged-in account, so no backend may be asked for it.
-///
-/// Reddit answers the saved, upvoted, downvoted and hidden listings of a user,
-/// `/user/me` and the `mod` and `friends` feeds with the data of whichever
-/// account asks, and a visitor can ask for any path. Anonymous requests get
-/// nothing for them, but a session backend would answer as its account. User
-/// pages are therefore an allowlist, so spellings Reddit decodes or
-/// normalizes (`%73aved`, `comments/../saved`) can't slip past.
-///
-/// The HTTP client rewrites a path before it sends it: it drops everything
-/// from a `#`, strips tabs and newlines, and resolves `..` segments. Visitors
-/// control raw characters of a path through cookies, so a route with a `#`, a
-/// backslash, whitespace or a control character is refused instead of judged,
-/// because what is sent is not what was checked.
-fn is_account_only(path: &str) -> bool {
-	let route = path.split('?').next().unwrap_or_default();
-	if route.chars().any(is_rewritable) {
-		return true;
+/// The r/popular region `path` asks for, unless it's global. Only `json`
+/// applies it, so it is tried first.
+fn region(path: &str) -> Option<String> {
+	if !path.starts_with("/r/popular") {
+		return None;
 	}
-	let segments = route_segments(path);
-	if segments
-		.iter()
-		.any(|segment| segment == "." || segment == ".." || segment.contains('/') || segment.contains(is_rewritable))
-	{
-		return true;
-	}
-	match segments.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-		["user" | "u", name, rest @ ..] => {
-			name_of(name) == "me"
-				|| !match rest {
-					[] | ["comments", ..] | ["m", _, ..] => true,
-					[listing] => PUBLIC_USER_LISTINGS.contains(listing),
-					_ => false,
-				}
-		}
-		["r", sub, ..] => sub.split('+').any(|part| matches!(name_of(part), "mod" | "friends")),
-		_ => false,
-	}
-}
-
-/// Whether a logged-in session must not be asked for `path`: everything
-/// `is_account_only` refuses, plus multireddits, which show the private ones
-/// of the account when it owns them.
-pub(crate) fn session_refuses(path: &str) -> bool {
-	is_account_only(path) || matches!(route_segments(path).iter().map(String::as_str).collect::<Vec<_>>().as_slice(), ["user" | "u", _, "m", ..])
+	param(&format!("?{}", path.split_once('?')?.1), "geo_filter").filter(|region| !region.is_empty() && region != "GLOBAL")
 }
 
 /// The memory the fetch cache may hold, as `value_size` counts it. Parsed
@@ -386,30 +323,40 @@ pub(crate) fn session_refuses(path: &str) -> bool {
 /// cache holds the same pages again, so 32 MiB filled the pod.
 const FETCH_CACHE_BYTES: usize = 12 * 1024 * 1024;
 
-type Fetched = Result<(Value, &'static str), String>;
+/// What `fetch_fresh` answers; the error says whether Reddit failed.
+type Fetched = Result<(Value, &'static str), (String, bool)>;
 
 static FETCH_CACHE: LazyLock<ByteCache<Fetched>> = LazyLock::new(|| ByteCache::new(FETCH_CACHE_BYTES, 100, Duration::from_secs(30)));
 
 /// Fetches `path` from the first backend that serves it, and names that backend.
+/// When Reddit refuses or fails, the last good response is served instead.
 ///
-/// The cache is keyed on the path, so only the query parameters that change
+/// The caches are keyed on the path, so only the query parameters that change
 /// the answer are kept (see `cache_key`): anyone can add to a URL, and every
 /// variation would otherwise be a copy of the page in memory and a request to
 /// Reddit. What the cache holds is limited in bytes, not entries, for the
 /// variations that no key can rule out.
 pub async fn fetch(path: String, quarantine: bool) -> Result<(Value, &'static str), String> {
-	if is_account_only(&path) {
-		return Err(ACCOUNT_ONLY_ERROR.to_string());
-	}
-
 	let Some(path) = cache_key::fetch_key(&path) else {
 		return Err("Invalid URL: the path is too long".to_string());
 	};
-	// Judge the normalised path too, in case normalisation ever changes more
-	// than the query string.
-	if is_account_only(&path) {
-		return Err(ACCOUNT_ONLY_ERROR.to_string());
+	let found = match fetch_fresh(path.clone(), quarantine).await {
+		Ok(found) => Ok(found),
+		Err((msg, true)) => stale::load(&path, quarantine).ok_or(msg),
+		Err((msg, false)) => Err(msg),
+	};
+	// Reddit echoes the region it applied; other backends' feeds have none
+	if let Ok((json, _)) = &found {
+		if region(&path).is_some() && json["data"]["geo_filter"].is_null() {
+			stale::mark_region_ignored();
+		}
 	}
+	found
+}
+
+/// `fetch` without the stale fallback; the error says whether Reddit failed
+/// (blocked, rate limited, down) rather than answered.
+async fn fetch_fresh(path: String, quarantine: bool) -> Fetched {
 	let key = format!("{quarantine} {}", cache_key::entry_key(&path));
 	let key_len = key.len();
 	if let Some(hit) = FETCH_CACHE.get(&key) {
@@ -418,7 +365,7 @@ pub async fn fetch(path: String, quarantine: bool) -> Result<(Value, &'static st
 	let result = fetch_uncached(path, quarantine).await;
 	let size = match &result {
 		Ok((json, _)) => value_size(json),
-		Err(msg) => msg.len(),
+		Err((msg, _)) => msg.len(),
 	} + key_len;
 	FETCH_CACHE.insert(key, result.clone(), size);
 	result
@@ -427,11 +374,18 @@ pub async fn fetch(path: String, quarantine: bool) -> Result<(Value, &'static st
 async fn fetch_uncached(path: String, quarantine: bool) -> Fetched {
 	let kind = Kind::of(&path);
 	let mut blocked = false;
+	let mut failed = false;
 	let mut last_error = None;
 
 	let backends: Order = match cursor_owner(&path).filter(|_| kind == Kind::Comments) {
 		Some(owner) => BACKENDS.iter().copied().filter(|backend| backend.name() == owner).collect(),
-		None => order(kind),
+		None => {
+			let mut order = order(kind);
+			if region(&path).is_some() {
+				order.sort_by_key(|backend| backend.name() != "json");
+			}
+			order
+		}
 	};
 	for backend in backends.into_iter().filter(|backend| usable(kind, *backend)) {
 		let result = backend.fetch(&path, quarantine).await;
@@ -439,27 +393,35 @@ async fn fetch_uncached(path: String, quarantine: bool) -> Fetched {
 			ranking(kind).record(backend.name(), outcome, Instant::now());
 		}
 		let error = match result {
-			Ok(json) => return Ok((json, backend.name())),
+			Ok(json) => {
+				stale::store(&path, quarantine, &json, backend.name());
+				return Ok((json, backend.name()));
+			}
 			Err(Failure::Unsupported) => {
 				debug!("{} can't serve {path}", backend.name());
 				continue;
 			}
 			Err(Failure::Final(msg)) if quarantine && backend.logged_in() && (msg == "quarantined" || msg == "gated") => msg,
-			Err(Failure::Final(msg)) => return Err(msg),
+			Err(Failure::Final(msg)) => return Err((msg, false)),
 			Err(Failure::Blocked) => {
 				blocked = true;
+				failed = true;
 				"blocked".to_string()
 			}
-			Err(Failure::RateLimited(msg) | Failure::Network(msg) | Failure::Invalid(msg)) => msg,
+			Err(Failure::RateLimited(msg) | Failure::Network(msg) | Failure::Invalid(msg)) => {
+				failed = true;
+				msg
+			}
 		};
 		warn!("{} {} failed for {path}: {error}", kind.name(), backend.name());
 		last_error = Some(error);
 	}
 
-	Err(match last_error {
+	let msg = match last_error {
 		Some(error) if !blocked => error,
 		_ => blocked_error(&path),
-	})
+	};
+	Err((msg, failed))
 }
 
 /// Turns the errors Reddit reports inside a JSON body into failures.
@@ -549,265 +511,6 @@ pub fn is_blocked_error(msg: &str) -> bool {
 }
 
 #[cfg(test)]
-mod account_only_tests {
-	use super::*;
-
-	#[test]
-	fn test_private_user_listings_are_account_only() {
-		for listing in [
-			"saved",
-			"upvoted",
-			"downvoted",
-			"hidden",
-			"SAVED",
-			"%73aved",
-			"saved.json",
-			"watching",
-			"preferences",
-			"overview/../saved",
-			"overview/saved",
-		] {
-			let path = format!("/user/spez/{listing}.json?raw_json=1");
-			assert!(is_account_only(&path), "{path}");
-			assert!(is_account_only(&path.replace("/user/", "/u/")), "{path}");
-		}
-		assert!(is_account_only("/user/spez/saved.json?raw_json=1&sort=new"));
-		assert!(is_account_only("/user/spez/upvoted?raw_json=1"));
-	}
-
-	#[test]
-	fn test_dot_segments_cannot_reach_account_only_pages() {
-		for path in [
-			"/user/spez/comments/../saved.json?raw_json=1",
-			"/user/spez/comments/%2e%2e/saved.json",
-			"/user/spez/comments/abc/../../me/about.json",
-			"/r/rust/../mod/hot.json",
-			"/r/rust/%2E%2E/friends/hot.json",
-			"/user/spez/./saved.json",
-		] {
-			assert!(is_account_only(path), "{path}");
-		}
-	}
-
-	#[test]
-	fn test_user_me_is_account_only() {
-		for path in [
-			"/user/me/about.json?raw_json=1",
-			"/user/me/overview.json",
-			"/user/ME/submitted.json",
-			"/u/me.json",
-			"/user/%6De/about.json",
-		] {
-			assert!(is_account_only(path), "{path}");
-		}
-		assert!(!is_account_only("/user/meme/about.json?raw_json=1"));
-		assert!(!is_account_only("/user/me_irl/overview.json"));
-	}
-
-	#[test]
-	fn test_mod_and_friends_feeds_are_account_only() {
-		for path in [
-			"/r/mod/hot.json?raw_json=1",
-			"/r/friends/new.json?raw_json=1",
-			"/r/Mod/about.json?raw_json=1",
-			"/r/mod.json",
-			"/r/rust%2Bmod/hot.json?raw_json=1",
-			"/r/friends%2Brust/hot.json",
-			"/r/rust+friends/hot.json",
-			"/r/%6Dod/hot.json",
-			"/r/mod/search.json?q=a&restrict_sr=on",
-		] {
-			assert!(is_account_only(path), "{path}");
-		}
-		for path in [
-			"/r/modest/hot.json",
-			"/r/friendsofrust/hot.json",
-			"/r/rust%2Bprogramming/hot.json",
-			"/r/rust/comments/abc/mod.json",
-		] {
-			assert!(!is_account_only(path), "{path}");
-		}
-	}
-
-	#[test]
-	fn test_public_user_pages_are_not_account_only() {
-		for path in [
-			"/user/spez/about.json?raw_json=1",
-			"/user/spez.json",
-			"/user/spez/overview.json?raw_json=1",
-			"/user/spez/submitted.json?sort=top&t=all&raw_json=1",
-			"/user/spez/comments.json?raw_json=1",
-			"/user/spez/gilded.json?raw_json=1",
-			"/user/spez/Comments.json",
-			"/u/spez/comments.json",
-			"/user/spez/comments/abc123/a_title.json?raw_json=1",
-			"/user/kjoneslol/m/sfwpornnetwork/hot.json?raw_json=1",
-			"/r/rust/hot.json?raw_json=1",
-			"/r/all/new.json",
-			"/r/popular/hot.json?geo_filter=GLOBAL",
-			"/by_id/t3_abc.json",
-			"/search.json?q=saved",
-			"/r/rust/search.json?q=user/me/saved&restrict_sr=on",
-			"/user/spez/overview.json?x=/user/me/saved",
-		] {
-			assert!(!is_account_only(path), "{path}");
-		}
-	}
-
-	#[test]
-	fn test_sessions_refuse_account_only_pages_and_multireddits() {
-		for path in [
-			"/user/spez/saved.json",
-			"/user/me/about.json",
-			"/r/mod/hot.json",
-			"/user/spez/m/private_multi/hot.json?raw_json=1",
-		] {
-			assert!(session_refuses(path), "{path}");
-		}
-		for path in [
-			"/user/spez/about.json",
-			"/user/spez/gilded.json",
-			"/user/spez/comments/abc/t.json",
-			"/r/rust/hot.json",
-			"/r/rust/comments/abc.json",
-		] {
-			assert!(!session_refuses(path), "{path}");
-		}
-	}
-
-	#[test]
-	fn test_fetch_refuses_account_only_pages_before_any_backend() {
-		crate::client::block_on_shared(async {
-			for path in [
-				"/user/spez/saved.json?raw_json=1",
-				"/user/spez/hidden.json",
-				"/user/me/about.json",
-				"/r/mod/hot.json",
-				"/r/friends/hot.json?raw_json=1",
-			] {
-				assert_eq!(
-					fetch(path.to_string(), false).await.map(|(_, backend)| backend),
-					Err(ACCOUNT_ONLY_ERROR.to_string()),
-					"{path}"
-				);
-				assert_eq!(json(path.to_string(), true).await, Err(ACCOUNT_ONLY_ERROR.to_string()), "{path}");
-			}
-		});
-	}
-
-	/// Paths a visitor can build through the `front_page` and `subscriptions`
-	/// cookies, which `wreq` rewrites before sending: it drops everything from a
-	/// `#`, strips tabs and newlines, and resolves `..` segments.
-	const REWRITTEN_PATHS: [&str; 12] = [
-		"/r/x/.\t./.\t./user/me/about.json?/hot.json?&raw_json=1",
-		"/r/x/.\t./.\t./user/spez/saved.json?/hot.json?&raw_json=1",
-		"/r/x/\t../\t../user/spez/upvoted.json#/hot.json?&raw_json=1",
-		"/r/mod.json#/hot.json?&raw_json=1",
-		"/r/friends.json#/hot.json?&raw_json=1",
-		"/r/mo\td/hot.json?&raw_json=1",
-		"/r/mo\nd/hot.json?&raw_json=1",
-		"/r/rust+fr\tiends/hot.json?&raw_json=1",
-		"/r/rust\\..\\..\\user\\spez\\saved.json?/hot.json?&raw_json=1",
-		"/r/rust%5C..%5C..%5Cuser%5Cspez%5Csaved.json?&raw_json=1",
-		"/user/spez/comments/%09../saved.json",
-		"/user/spez/saved.json#.json",
-	];
-
-	#[test]
-	fn test_paths_wreq_rewrites_are_account_only() {
-		for path in REWRITTEN_PATHS {
-			assert!(is_account_only(path), "{path:?}");
-			assert!(session_refuses(path), "{path:?}");
-		}
-	}
-
-	/// Reddit also strips `.api`, `.json-html`, `.json-compact` and `.json/`
-	/// from the name of a subreddit or user, so `/r/mod.api` is `/r/mod`.
-	const EXTENDED_NAMES: [&str; 11] = [
-		"/r/mod.api?/hot.json?&raw_json=1",
-		"/r/friends.api?/hot.json?&raw_json=1",
-		"/r/mod.json-html?/hot.json?&raw_json=1",
-		"/r/mod.json-compact?/hot.json?&raw_json=1",
-		"/r/MOD.api?/hot.json?&raw_json=1",
-		"/r/mod%2Eapi?/hot.json?&raw_json=1",
-		"/r/mod%2ejson-html?/hot.json?&raw_json=1",
-		"/r/mod.json/?/hot.json?&raw_json=1",
-		"/r/rust+mod.api?/hot.json?&raw_json=1",
-		"/user/me.api/about.json",
-		"/user/me.json-html/about.json",
-	];
-
-	#[test]
-	fn test_extended_names_are_account_only() {
-		for path in EXTENDED_NAMES {
-			assert!(is_account_only(path), "{path:?}");
-			assert!(session_refuses(path), "{path:?}");
-		}
-		for path in ["/r/rust.api/hot.json", "/user/spez.api/about.json", "/r/modern/hot.json"] {
-			assert!(!is_account_only(path), "{path:?}");
-		}
-	}
-
-	#[test]
-	fn test_session_backends_refuse_extended_names() {
-		crate::client::block_on_shared(async {
-			for path in EXTENDED_NAMES {
-				let result = cookied_json::CookiedJson.fetch(path, false).await;
-				assert!(matches!(result, Err(Failure::Unsupported)), "{path:?}: {result:?}");
-				assert_eq!(
-					fetch(path.to_string(), false).await.map(|(_, backend)| backend),
-					Err(ACCOUNT_ONLY_ERROR.to_string()),
-					"{path:?}"
-				);
-			}
-		});
-	}
-
-	#[test]
-	fn test_encoded_queries_are_not_account_only() {
-		for path in [
-			"/search.json?q=a%20b%23c&after=&raw_json=1",
-			"/r/rust/search.json?q=a%09b&restrict_sr=on",
-			"/r/rust/hot.json?after=t3_abc&raw_json=1",
-			"/user/spez/overview.json?x=a b#c\\d",
-		] {
-			assert!(!is_account_only(path), "{path:?}");
-		}
-	}
-
-	#[test]
-	fn test_session_backends_refuse_paths_wreq_rewrites() {
-		crate::client::block_on_shared(async {
-			for path in REWRITTEN_PATHS {
-				let result = cookied_json::CookiedJson.fetch(path, false).await;
-				assert!(matches!(result, Err(Failure::Unsupported)), "{path:?}: {result:?}");
-				assert_eq!(
-					fetch(path.to_string(), false).await.map(|(_, backend)| backend),
-					Err(ACCOUNT_ONLY_ERROR.to_string()),
-					"{path:?}"
-				);
-			}
-		});
-	}
-
-	#[test]
-	fn test_session_backends_refuse_account_only_pages() {
-		crate::client::block_on_shared(async {
-			for path in [
-				"/user/spez/saved.json?raw_json=1",
-				"/user/spez/upvoted.json",
-				"/user/me/about.json",
-				"/r/mod/hot.json",
-				"/user/spez/m/multi/hot.json",
-			] {
-				let result = cookied_json::CookiedJson.fetch(path, false).await;
-				assert!(matches!(result, Err(Failure::Unsupported)), "{path}: {result:?}");
-			}
-		});
-	}
-}
-
-#[cfg(test)]
 mod tests {
 	use super::*;
 	use sealed_test::prelude::*;
@@ -816,18 +519,24 @@ mod tests {
 		order.iter().map(|backend| backend.name()).collect()
 	}
 
-	/// `expected` without the backends this build doesn't have.
-	fn in_build<'a>(expected: &[&'a str]) -> Vec<&'a str> {
-		expected.iter().copied().filter(|name| BACKENDS.iter().any(|backend| backend.name() == *name)).collect()
+	#[test]
+	fn test_region() {
+		assert_eq!(region("/r/popular/hot.json?&raw_json=1&geo_filter=DE"), Some("DE".into()));
+		assert_eq!(region("/r/popular/hot.json?&raw_json=1&geo_filter=GLOBAL"), None);
+		assert_eq!(region("/r/rust/hot.json?geo_filter=DE"), None);
 	}
 
 	#[test]
 	fn test_json_path() {
-		assert_eq!(Kind::json_path("/r/all/new.json?raw_json=1"), "/r/all+/new.json?raw_json=1");
-		assert_eq!(Kind::json_path("/r/all.json?raw_json=1"), "/r/all+.json?raw_json=1");
+		assert_eq!(Kind::json_path("/r/all/new.json?raw_json=1"), "/r/all%2B/new.json?raw_json=1");
+		assert_eq!(Kind::json_path("/r/all.json?raw_json=1"), "/r/all%2B.json?raw_json=1");
 		for path in ["/r/allthingsdnd/hot.json", "/r/all/search.json?q=rust", "/r/all/about.json", "/r/rust/hot.json"] {
 			assert_eq!(Kind::json_path(path), path);
 		}
+		assert_eq!(Kind::anonymous_json_path("/r/all/new.json?&raw_json=1&after=t3_x"), "/new.json?&raw_json=1&after=t3_x");
+		assert_eq!(Kind::anonymous_json_path("/r/all/rising.json?raw_json=1"), "/rising.json?raw_json=1");
+		assert_eq!(Kind::anonymous_json_path("/r/all/top.json?t=day"), "/r/all%2B/top.json?t=day");
+		assert_eq!(Kind::anonymous_json_path("/r/allnew/new.json"), "/r/allnew/new.json");
 	}
 
 	#[test]
@@ -856,10 +565,10 @@ mod tests {
 	#[test]
 	#[sealed_test]
 	fn test_default_order() {
-		assert_eq!(names(&order(Kind::Comments)), in_build(&["gql", "cookied-json", "obscura-cookied-json", "scraped", "json"]));
-		assert_eq!(names(&order(Kind::Listing)), in_build(&["json", "gql", "cookied-json", "obscura-cookied-json"]));
-		assert_eq!(names(&order(Kind::Wiki)), in_build(&["json", "cookied-json", "obscura-cookied-json"]));
-		assert_eq!(names(&order(Kind::All)), in_build(&["json", "gql", "cookied-json", "obscura-cookied-json"]));
+		assert_eq!(names(&order(Kind::Comments)), ["gql", "cookied-json", "scraped", "json"]);
+		assert_eq!(names(&order(Kind::Listing)), ["json", "gql", "scraped", "cookied-json"]);
+		assert_eq!(names(&order(Kind::Wiki)), ["gql", "cookied-json"]);
+		assert_eq!(names(&order(Kind::All)), ["json", "cookied-json"]);
 	}
 
 	#[test]
@@ -872,14 +581,14 @@ mod tests {
 	#[test]
 	#[sealed_test(env = [("REDLIB_ENDPOINTS", ""), ("REDLIB_ENDPOINTS_LISTING", "gql")])]
 	fn test_empty_setting_means_unset() {
-		assert_eq!(names(&order(Kind::Wiki)), in_build(&["json", "cookied-json", "obscura-cookied-json"]));
+		assert_eq!(names(&order(Kind::Wiki)), ["gql", "cookied-json"]);
 		assert_eq!(names(&order(Kind::Listing)), ["gql"]);
 	}
 
 	#[test]
 	#[sealed_test(env = [("REDLIB_ENDPOINTS_USER", "nonsense")])]
 	fn test_unusable_order_falls_back_to_the_default() {
-		assert_eq!(names(&order(Kind::User)), in_build(&["gql", "cookied-json", "obscura-cookied-json"]));
+		assert_eq!(names(&order(Kind::User)), ["gql", "cookied-json"]);
 	}
 
 	#[test]
@@ -911,6 +620,7 @@ mod tests {
 			("/r/all.json", Kind::All),
 			("/r/all/search.json?q=rust", Kind::Search),
 			("/r/rust/about.json?raw_json=1", Kind::Subreddit),
+			("/r/rust/api/widgets?raw_json=1", Kind::Subreddit),
 			("/search.json?q=rust", Kind::Search),
 			("/r/rust/search.json?q=async&restrict_sr=on", Kind::Search),
 			("/subreddits/search.json?q=rust&limit=3", Kind::Search),

@@ -12,10 +12,15 @@ use log::{info, warn};
 use redlib::body::Body;
 use redlib::client::{canonical_path, proxy, CLIENT};
 use redlib::server::{self, RequestExt};
-use redlib::utils::{error, gallery_redirect_path, get_source_url, redirect, redirect_local, ThemeAssets};
+use redlib::utils::{error, gallery_redirect_path, get_source_url, redirect, ThemeAssets};
 use redlib::{config, duplicates, headers, instance_info, mcp, oidc, post, search, settings, subreddit, user};
 
 use redlib::client::OAUTH_CLIENT;
+
+// musl's malloc serialises the tokio worker threads; the release binaries are static musl.
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 // Create Services
 
@@ -124,7 +129,16 @@ async fn style() -> Result<Response<Body>, String> {
 	for file in ThemeAssets::iter() {
 		res.push('\n');
 		let theme = ThemeAssets::get(file.as_ref()).unwrap();
-		res.push_str(std::str::from_utf8(theme.data.as_ref()).unwrap());
+		let css = std::str::from_utf8(theme.data.as_ref()).unwrap();
+		res.push_str(css);
+		// `light-<theme>` and `dark-<theme>`: the theme only while the browser is in that scheme
+		let name = file.trim_end_matches(".css");
+		for scheme in ["light", "dark"] {
+			let scoped = css
+				.replace(&format!(".{name} "), &format!(".{scheme}-{name} "))
+				.replace(&format!(".{name})"), &format!(".{scheme}-{name})"));
+			res.push_str(&format!("\n@media (prefers-color-scheme: {scheme}) {{\n{scoped}}}\n"));
+		}
 	}
 	Ok(
 		Response::builder()
@@ -150,7 +164,7 @@ async fn main() {
 	let setting_on = |key: &str| config::get_setting(key).as_deref() == Some("on");
 
 	let matches = Command::new("Redlib")
-		.version(env!("CARGO_PKG_VERSION"))
+		.version(env!("REDLIB_VERSION"))
 		.about("Private front-end for Reddit written in Rust ")
 		.arg(Arg::new("ipv4-only").short('4').long("ipv4-only").help("Listen on IPv4 only").num_args(0))
 		.arg(Arg::new("ipv6-only").short('6').long("ipv6-only").help("Listen on IPv6 only").num_args(0))
@@ -191,7 +205,27 @@ async fn main() {
 				.default_value(setting_or("REDLIB_HSTS", "604800"))
 				.num_args(1),
 		)
+		.arg(
+			Arg::new("cacert")
+				.long("cacert")
+				.value_name("FILE")
+				.help("Trust only the CA certificates in this PEM file for upstream TLS, to inspect traffic through a proxy (debugging only)")
+				.num_args(1),
+		)
 		.get_matches();
+
+	if let Some(path) = &matches.get_one::<String>("cacert").cloned().or_else(|| config::get_setting("REDLIB_CACERT")) {
+		match std::fs::read(path).map_err(|e| e.to_string()).and_then(|pem| redlib::client::ca_store(&pem)) {
+			Ok(store) => {
+				_ = redlib::client::CA_STORE.set(store);
+				warn!("--cacert / REDLIB_CACERT: upstream TLS now trusts only the certificates in {path}. This is for debugging.");
+			}
+			Err(e) => {
+				eprintln!("--cacert / REDLIB_CACERT {path}: {e}");
+				std::process::exit(1);
+			}
+		}
+	}
 
 	redlib::backends::log_orders();
 
@@ -241,10 +275,7 @@ async fn main() {
 
 	// Define default headers (added to all responses)
 	app.default_headers = headers! {
-		// Not `no-referrer`: that makes browsers send `Origin: null` on same-origin form POSTs, which
-		// the cross-site POST check (utils::is_same_origin_post) has to refuse for browsers without
-		// `Sec-Fetch-Site`. Other sites still get no Referer.
-		"Referrer-Policy" => "same-origin",
+		"Referrer-Policy" => "no-referrer",
 		"X-Content-Type-Options" => "nosniff",
 		"X-Frame-Options" => "DENY",
 		"Content-Security-Policy" => "default-src 'none'; font-src 'self'; script-src 'self' blob:; manifest-src 'self'; media-src 'self' data: blob: about:; style-src 'self' 'unsafe-inline'; base-uri 'none'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; connect-src 'self'; worker-src blob:;"
@@ -314,6 +345,9 @@ async fn main() {
 		.get(|_| resource(include_str!("../static/check_update.js"), "text/javascript", false).boxed());
 	app.at("/copy.js").get(|_| resource(include_str!("../static/copy.js"), "text/javascript", false).boxed());
 	app
+		.at("/themePreview.js")
+		.get(|_| resource(include_str!("../static/themePreview.js"), "text/javascript", false).boxed());
+	app
 		.at("/static/keyboardcommands.js")
 		.get(|_| resource(include_str!("../static/keyboardcommands.js"), "text/javascript", false).boxed());
 	app
@@ -325,6 +359,7 @@ async fn main() {
 	app
 		.at("/searchTabs.js")
 		.get(|_| resource(include_str!("../static/searchTabs.js"), "text/javascript", false).boxed());
+	app.at("/share.js").get(|_| resource(include_str!("../static/share.js"), "text/javascript", false).boxed());
 
 	app.at("/commits.atom").get(|_| async move { proxy_commit_info().await }.boxed());
 	app.at("/instances.json").get(|_| async move { proxy_instances().await }.boxed());
@@ -337,15 +372,21 @@ async fn main() {
 		.at("/packaged-external/*path")
 		.get(|r| proxy(r, "https://external-packaged-media.redd.it/{path}").boxed());
 	app.at("/img/*path").get(|r| proxy(r, "https://i.redd.it/{path}").boxed());
-	app.at("/thumb/:point/:id").get(|r| proxy(r, "https://{point}.thumbs.redditmedia.com/{id}").boxed());
+	// One route per upstream host: a host built from the path could be any name under the domain
+	app.at("/thumb/a/:id").get(|r| proxy(r, "https://a.thumbs.redditmedia.com/{id}").boxed());
+	app.at("/thumb/b/:id").get(|r| proxy(r, "https://b.thumbs.redditmedia.com/{id}").boxed());
 	app.at("/emoji/:id/:name").get(|r| proxy(r, "https://emoji.redditmedia.com/{id}/{name}").boxed());
 	app
 		.at("/emote/:subreddit_id/:filename")
 		.get(|r| proxy(r, "https://reddit-econ-prod-assets-permanent.s3.amazonaws.com/asset-manager/{subreddit_id}/{filename}").boxed());
 	app
-		.at("/preview/:loc/award_images/:fullname/:id")
-		.get(|r| proxy(r, "https://{loc}view.redd.it/award_images/{fullname}/{id}").boxed());
-	app.at("/preview/:loc/:id").get(|r| proxy(r, "https://{loc}view.redd.it/{id}").boxed());
+		.at("/preview/pre/award_images/:fullname/:id")
+		.get(|r| proxy(r, "https://preview.redd.it/award_images/{fullname}/{id}").boxed());
+	app
+		.at("/preview/external-pre/award_images/:fullname/:id")
+		.get(|r| proxy(r, "https://external-preview.redd.it/award_images/{fullname}/{id}").boxed());
+	app.at("/preview/pre/:id").get(|r| proxy(r, "https://preview.redd.it/{id}").boxed());
+	app.at("/preview/external-pre/:id").get(|r| proxy(r, "https://external-preview.redd.it/{id}").boxed());
 	app.at("/style/*path").get(|r| proxy(r, "https://styles.redditmedia.com/{path}").boxed());
 	app.at("/static/*path").get(|r| proxy(r, "https://www.redditstatic.com/{path}").boxed());
 	if redlib::utils::enable_giphy() {
@@ -399,9 +440,9 @@ async fn main() {
 
 	// Configure settings
 	app.at("/settings").get(|r| settings::get(r).boxed()).post(|r| settings::set(r).boxed());
-	app.at("/settings/restore").get(|r| settings::restore(r).boxed()).post(|r| settings::restore(r).boxed());
+	app.at("/settings/restore").get(|r| settings::restore(r).boxed());
 	app.at("/settings/encoded-restore").post(|r| settings::encoded_restore(r).boxed());
-	app.at("/settings/update").get(|r| settings::update(r).boxed()).post(|r| settings::update(r).boxed());
+	app.at("/settings/update").get(|r| settings::update(r).boxed());
 
 	// RSS Subscriptions. Feeds are built from the JSON API, not Reddit's own feeds.
 	// A trailing slash before the extension (`/r/rust/top/.rss`) is normalized away by the server.
@@ -489,7 +530,7 @@ async fn main() {
 			match req.param("id").as_deref() {
 				// Subreddit post share link
 				Some(id) if (8..12).contains(&id.len()) => match canonical_path(format!("/r/{sub}/s/{id}"), 3).await {
-					Ok(Some(path)) => Ok(redirect_local(&path)),
+					Ok(Some(path)) => Ok(redirect(&path)),
 					Ok(None) => error(req, "Post ID is invalid. It may point to a post on a community that has been banned.").await,
 					Err(e) => error(req, &e).await,
 				},
@@ -505,7 +546,7 @@ async fn main() {
 			match req.param("id").as_deref() {
 				// User post share link
 				Some(id) if (8..12).contains(&id.len()) => match canonical_path(format!("/u/{name}/s/{id}"), 3).await {
-					Ok(Some(path)) => Ok(redirect_local(&path)),
+					Ok(Some(path)) => Ok(redirect(&path)),
 					Ok(None) => error(req, "Post ID is invalid. It may point to a post on a user that has been banned.").await,
 					Err(e) => error(req, &e).await,
 				},
@@ -535,7 +576,7 @@ async fn main() {
 				// Short link for post
 				Some(id) if (5..8).contains(&id.len()) => match canonical_path(format!("/comments/{id}"), 3).await {
 					Ok(path_opt) => match path_opt {
-						Some(path) => Ok(redirect_local(&path)),
+						Some(path) => Ok(redirect(&path)),
 						None => error(req, "Post ID is invalid. It may point to a post on a community that has been banned.").await,
 					},
 					Err(e) => error(req, &e).await,
@@ -550,7 +591,7 @@ async fn main() {
 	// Default service in case no routes match
 	app.at("/*").get(|req| error(req, "Nothing here").boxed());
 
-	println!("Running Redlib v{} on {listener}!", env!("CARGO_PKG_VERSION"));
+	println!("Running Redlib {} on {listener}!", env!("REDLIB_VERSION"));
 
 	let server = app.listen(&listener);
 

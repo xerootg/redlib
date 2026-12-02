@@ -500,6 +500,135 @@ aside {
 #sidebar_contents {
     margin-top: 10px;
 }
+
+/* New Reddit's sidebar widgets: one box per widget, titled ones fold */
+/* full width even with every box closed: the panel centres its children,
+   which shrinks the contents to their widest title */
+#sidebar {
+    align-items: stretch;
+}
+
+#sidebar > summary {
+    text-align: center;
+}
+
+.widget + .widget {
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid var(--highlighted);
+}
+
+.widget_title {
+    font-size: 14px;
+    font-weight: bold;
+    text-transform: uppercase;
+    color: var(--text);
+    cursor: pointer;
+}
+
+.widget[open] > .widget_title {
+    margin-bottom: 8px;
+}
+
+/* links red like everywhere else; the titles above are white */
+.widget a,
+.widget .md a,
+.widget .md a * {
+    color: var(--accent);
+}
+
+/* the marker hangs in the left padding, so long rules wrap under their text
+   and descriptions line up with it */
+.widget_rule {
+    padding: 8px 0 8px 1.2em;
+}
+
+.widget_rule > summary {
+    list-style-position: outside;
+}
+
+/* rules without a description get the same marker, unseen, so all rule
+   numbers line up */
+.widget_rule_plain {
+    display: list-item;
+    list-style: disclosure-closed outside;
+}
+
+.widget_rule_plain::marker {
+    color: transparent;
+}
+
+.widget_rule > .md {
+    margin-top: 6px;
+}
+
+.widget_links {
+    list-style: none;
+    padding: 0;
+}
+
+/* compact community rows: icon, name, members on the right */
+.widget_communities {
+    list-style: none;
+    padding: 0;
+}
+
+.widget_communities li {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 3px 0;
+}
+
+.widget_communities a {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.widget_communities img,
+.widget_communities .default_sub_icon {
+    width: 24px;
+    height: 24px;
+    border-radius: 100%;
+    flex-shrink: 0;
+}
+
+.widget_communities .default_sub_icon {
+    font-size: 10px;
+}
+
+.widget_members {
+    color: var(--visited);
+    font-size: 13px;
+    flex-shrink: 0;
+}
+
+.widget_more > summary {
+    padding: 4px 0;
+}
+
+/* link boxes: plain links, one per line */
+.widget_links > li {
+    padding: 3px 0;
+}
+
+.widget_submenu ul {
+    list-style: none;
+    padding: 4px 0 0 16px;
+}
+
+.widget_submenu li {
+    padding: 2px 0;
+}
+
+.widget_image {
+    max-width: 100%;
+    border-radius: 5px;
+}
 #sidebar_label,
 #subreddit_label {
     padding: 10px;
@@ -514,6 +643,24 @@ aside {
     border-radius: 100%;
     padding: 10px;
     margin: 10px;
+}
+
+/* Reddit's generic "r/" icon for subreddits without their own */
+.default_sub_icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    border-radius: 100%;
+    background: var(--highlighted);
+    background-clip: content-box;
+    color: var(--text);
+    font-weight: bold;
+}
+
+#sub_icon.default_sub_icon {
+    box-sizing: content-box;
+    font-size: 40px;
 }
 
 #user_title,
@@ -564,16 +711,46 @@ aside {
     white-space: nowrap;
 }
 
+#sub_actions {
+    grid-template-columns: 1fr 1fr auto;
+}
+
+/* Both states share one grid cell, so swapping them never changes the width */
+.share {
+    display: inline-grid;
+}
+
+.share > * {
+    grid-area: 1 / 1;
+}
+
+.share:not(.copied) > :last-child,
+.share.copied > :first-child {
+    visibility: hidden;
+}
+
+/* A filled glyph: the global svg stroke would outline it */
+.share svg {
+    stroke: none;
+}
+
 summary:not(.comment_data):hover {
     text-decoration: underline;
 }
 
-#instance_info details[open] > summary,
-#feeds[open] > summary {
+#instance_info details[open] > summary {
     margin-bottom: 10px;
 }
 
 #user_details > label,
+/* label above its number, one column per stat */
+#sub_details {
+    grid-template-columns: none;
+    grid-template-rows: auto auto;
+    grid-auto-flow: column;
+    grid-auto-columns: 1fr;
+}
+
 #sub_details > label {
     color: var(--accent);
 }
@@ -584,6 +761,7 @@ summary:not(.comment_data):hover {
 #user_subscription,
 #sub_filter,
 #user_filter,
+#sub_share,
 #sub_rss,
 #user_rss {
     margin-top: 20px;
@@ -651,6 +829,8 @@ summary:not(.comment_data):hover {
 
 #feed_list {
     position: absolute;
+    /* gap here, not on the summary: that would make the menubar taller */
+    margin-top: 10px;
     display: flex;
     min-width: 100%;
     max-height: 500px;
@@ -705,7 +885,7 @@ summary:not(.comment_data):hover {
     line-height: 35px;
 }
 
-#top > div {
+#top > .active {
     border-bottom: 2px solid var(--text);
 }
 
@@ -1130,10 +1310,15 @@ main > * > footer > a {
     margin-right: 10px;
 }
 
-.search_subreddit_left img {
+.search_subreddit_left img,
+.search_subreddit_left .default_sub_icon {
     width: 35px;
     height: 35px;
     border-radius: 100%;
+}
+
+.search_subreddit_left .default_sub_icon {
+    font-size: 14px;
 }
 
 .search_subreddit_right {
@@ -1263,21 +1448,7 @@ a.search_subreddit:hover .search_subreddit_name {
     font-size: 12px;
 }
 
-.post_notification a,
-.post_notification .link-button {
-    text-decoration: underline;
-}
-
-/* A POST button that reads as a link (settings changes must not be GET links) */
-.link-button {
-    display: inline;
-    padding: 0;
-    font: inherit;
-    font-weight: normal;
-    color: inherit;
-}
-
-.link-button:hover {
+.post_notification a {
     text-decoration: underline;
 }
 
@@ -1338,6 +1509,17 @@ a.search_subreddit:hover .search_subreddit_name {
     font-weight: bold;
 }
 
+/* Not `.advertiser`: EasyList hides that class */
+.author_badge {
+    color: var(--accent);
+    border: 1px solid var(--accent);
+    padding: 1px 4px;
+    font-size: 11px;
+    border-radius: 5px;
+    font-weight: bold;
+    vertical-align: middle;
+}
+
 .spoiler {
     color: var(--spoiler);
     margin-left: 5px;
@@ -1368,6 +1550,12 @@ a.search_subreddit:hover .search_subreddit_name {
     max-height: 512px;
     display: block;
     margin: auto;
+}
+
+/* Size from the attributes, not the poster: WebKit drops the poster's size when playback starts and the posts below jump under the finger */
+.post_media_video[style] {
+    aspect-ratio: var(--w) / var(--h);
+    width: min(var(--w) * 1px, 512px * var(--w) / var(--h));
 }
 
 .post_media_image.short svg,
@@ -1951,6 +2139,11 @@ summary.comment_data {
     margin-top: 7px;
 }
 
+/* Only the System theme follows the browser's light or dark scheme */
+fieldset:not(:has(#theme option[value="system"]:checked)) .system_theme {
+    display: none;
+}
+
 .prefs-group > *:not(:last-child) {
     margin-right: 1ch;
 }
@@ -2113,6 +2306,37 @@ h6 {
 
 .md code:not(.md pre > code) {
     background: var(--highlighted);
+    border-radius: 3px;
+    padding: 0 3px;
+}
+
+/* Syntax highlighting: hues mixed with the theme's text colour, so they keep
+   their contrast in light and dark themes */
+.hl-comment {
+    color: color-mix(in srgb, var(--text) 55%, transparent);
+    font-style: italic;
+}
+.hl-keyword,
+.hl-storage {
+    color: color-mix(in srgb, #c678dd 75%, var(--text));
+}
+.hl-keyword.hl-operator {
+    color: inherit;
+}
+.hl-string {
+    color: color-mix(in srgb, #98c379 75%, var(--text));
+}
+.hl-constant {
+    color: color-mix(in srgb, #d19a66 75%, var(--text));
+}
+.hl-entity.hl-name.hl-function,
+.hl-support.hl-function {
+    color: color-mix(in srgb, #61afef 75%, var(--text));
+}
+.hl-entity.hl-name.hl-type,
+.hl-entity.hl-name.hl-class,
+.hl-support.hl-type {
+    color: color-mix(in srgb, #e5c07b 75%, var(--text));
 }
 
 /* Tables */
@@ -2166,6 +2390,14 @@ th {
     white-space: pre-wrap;
     word-break: break-all;
 }
+#error .error_subreddits {
+    list-style: none;
+    padding: 0;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 6px 14px;
+}
 #error .error_links {
     opacity: 0.85;
 }
@@ -2190,6 +2422,23 @@ body > footer.has_update {
 }
 body.update_footer_shown {
     padding-bottom: calc(2 * var(--footer-height));
+}
+/* Same bar at the top while a page is served from the stale cache */
+.stale_banner {
+    width: 100%;
+    min-height: var(--footer-height);
+    padding: 6px 10px;
+    line-height: 18px;
+    box-sizing: border-box;
+    background: var(--accent);
+    color: white;
+    text-align: center;
+}
+/* Stands in for the fixed navbar while the bar shows */
+.top_bars.sticky {
+    position: sticky;
+    top: 0;
+    z-index: 2;
 }
 #error a {
     color: var(--accent);
@@ -2255,8 +2504,7 @@ body.update_footer_shown {
     width: 100%;
 }
 
-#nsfw_landing a,
-#nsfw_landing .link-button {
+#nsfw_landing a {
     color: var(--accent);
 }
 

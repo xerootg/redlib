@@ -20,7 +20,37 @@
                     <div class="prefs-group">
                         <label for="theme">Theme:</label>
                         <select name="theme" id="theme">
-                            {{ utils::options(prefs.theme, prefs.available_themes, "system") }}
+                            {% for value in prefs.available_themes %}
+                                <option value="{{ value }}" {% if prefs.theme == value.to_string() || (prefs.theme == "" && value == "system") %}selected{% endif %}>
+                                    {{ crate::utils::theme_label(value) }}
+                                </option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <div class="prefs-group system_theme">
+                        <label for="light_theme">Light theme:</label>
+                        <select name="light_theme" id="light_theme">
+                            <option value="" {% if prefs.light_theme == "" %}selected{% endif %}>Default</option>
+                            {% for value in prefs.available_themes %}
+                                {% if value != "system" %}
+                                    <option value="{{ value }}" {% if prefs.light_theme == value.to_string() %}selected{% endif %}>
+                                        {{ crate::utils::theme_label(value) }}
+                                    </option>
+                                {% endif %}
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <div class="prefs-group system_theme">
+                        <label for="dark_theme">Dark theme:</label>
+                        <select name="dark_theme" id="dark_theme">
+                            <option value="" {% if prefs.dark_theme == "" %}selected{% endif %}>Default</option>
+                            {% for value in prefs.available_themes %}
+                                {% if value != "system" %}
+                                    <option value="{{ value }}" {% if prefs.dark_theme == value.to_string() %}selected{% endif %}>
+                                        {{ crate::utils::theme_label(value) }}
+                                    </option>
+                                {% endif %}
+                            {% endfor %}
                         </select>
                     </div>
                 </fieldset>
@@ -50,7 +80,7 @@
     <input type="checkbox" name="wide" id="wide" {% if prefs.wide=="on" %}checked{% endif %}>
 </div>
 <div class="prefs-group">
-    <label for="geo_filter">Geo Filter:</label>
+    <label for="geo_filter">r/Popular region:</label>
     <select name="geo_filter" id="geo_filter">
         {% for (code, label) in self::GEO_FILTERS %}
             <option value="{{ code }}" {% if prefs.geo_filter == code.to_string() %}selected{% endif %}>{{ label }}</option>
@@ -86,6 +116,11 @@
     <div class="prefs-group">
         <label for="max_comment_thread_depth">Comment thread depth limit (0 to disable):</label>
         <input type="number" name="max_comment_thread_depth" id="max_comment_thread_depth" min="0" value="{% if prefs.max_comment_thread_depth.is_empty() %}0{% else %}{{ prefs.max_comment_thread_depth }}{% endif %}">
+    </div>
+    <div class="prefs-group">
+        <label for="more_replies_new_page">Always open replies in thread view:</label>
+        <input type="hidden" value="off" name="more_replies_new_page">
+        <input type="checkbox" name="more_replies_new_page" id="more_replies_new_page" {% if prefs.more_replies_new_page=="on" %}checked{% endif %}>
     </div>
     <div class="prefs-group">
         <label for="blur_spoiler">Blur spoiler previews:</label>
@@ -166,6 +201,10 @@
             <input type="checkbox" name="clean_urls" {% if
                    prefs.clean_urls=="on" %}checked{% endif %}>
 </div>
+<div class="prefs-group">
+    <label for="share_link">Share links point to:</label>
+    <input type="text" inputmode="url" name="share_link" id="share_link" value="{{ prefs.share_link }}" placeholder="{{ prefs.share_base() }}">
+</div>
 </fieldset>
 <input type="hidden" value="{{ return_url }}" name="return_to">
 <input id="save" type="submit" value="Save">
@@ -219,6 +258,7 @@
     <br />
     <div>
         <script src="/copy.js?v={{ crate::utils::short_git_hash() }}"></script>
+        <script src="/themePreview.js?v={{ crate::utils::short_git_hash() }}"></script>
         <label for="bincode_str">Or, export/import here (be sure to save first):</label>
         <br />
         <input type="text" id="bincode_str" name="bincode_str"

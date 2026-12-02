@@ -10,6 +10,8 @@ backends::tests::test_private_sub
 client::tests::test_obfuscated_share_link
 oauth::tests::test_mobile_spoof_backend
 oauth::tests::test_oauth_client
+oauth::tests::test_oauth_client_refresh
+oauth::tests::test_oauth_headers_len
 oauth::tests::test_oauth_token_exists
 subreddit::tests::test_fetching_subreddit
 subreddit::tests::test_gated_and_quarantined

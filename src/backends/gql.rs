@@ -67,6 +67,9 @@ pub async fn json(path: &str, quarantine: bool) -> Option<Result<Value, String>>
 	Some(match segments.as_slice() {
 		["by_id", ids] => posts_by_ids(ids.split(',').collect()).await,
 		["r", sub, "about"] => about(sub, quarantine).await,
+		["r", sub, "wiki", "pages"] => wiki_pages(sub).await,
+		// Only a page's latest revision is in GraphQL, not its history
+		["r", _, "wiki", "revisions", ..] => return None,
 		["r", sub, "wiki", page @ ..] => wiki(sub, &page.join("/")).await,
 		["search"] => search(path, None, search_pane(path)).await,
 		["r", sub, "search"] => search(path, Some(sub), search_pane(path)).await,
@@ -591,6 +594,71 @@ fn wiki_json(node: &Value, sub: &str) -> Result<Value, String> {
 	Ok(json_value!({ "kind": "wikipage", "data": {
 		"content_html": format!("<div class=\"md wiki\">{}</div>", wiki_toc(&render(&richtext["document"], &content["richtextMedia"]))),
 	} }))
+}
+
+/// The JSON API's `wiki/pages.json`. Every answer of the wiki query carries
+/// the page tree, so this asks for the index without its content.
+async fn wiki_pages(sub: &str) -> Result<Value, String> {
+	let variables = json_value!({
+		"subredditName": sub,
+		"pageName": "index",
+		"includePage": true,
+		"includePageContent": false,
+		"includeMediaFragment": false,
+		"includeIsRevisable": false,
+		"includeRevisionsCount": false,
+		"includePageTitle": false,
+	});
+	let response = query("SubredditWiki", SUBREDDIT_WIKI_HASH, &variables).await?;
+	wiki_pages_json(&response["data"]["subredditInfoByName"], sub)
+}
+
+/// The paths of the pages in a wiki's tree; a disabled wiki is only a `reason`, as in the JSON API.
+fn wiki_pages_json(node: &Value, sub: &str) -> Result<Value, String> {
+	if node["__typename"] != "Subreddit" {
+		return Err(format!("r/{sub} is unavailable"));
+	}
+	let index = &node["wiki"]["index"];
+	if index["status"] != "VALID" {
+		return Ok(json_value!({ "reason": index["status"] }));
+	}
+	let pages: Vec<&Value> = index["pageTree"]
+		.as_array()
+		.into_iter()
+		.flatten()
+		.filter(|page| page["isPagePresent"] == true)
+		.map(|page| &page["path"])
+		.collect();
+	Ok(json_value!({ "kind": "wikipagelisting", "data": pages }))
+}
+
+#[cfg(test)]
+mod wiki_route_tests {
+	use super::*;
+
+	#[test]
+	fn test_wiki_pages_json() {
+		let node = json_value!({ "__typename": "Subreddit", "wiki": { "index": { "status": "VALID", "pageTree": [
+			{ "path": "faq", "isPagePresent": true },
+			{ "path": "guides", "isPagePresent": false },
+			{ "path": "guides/cooling", "isPagePresent": true },
+		] } } });
+		let pages = wiki_pages_json(&node, "x").unwrap();
+		assert_eq!(pages["kind"], "wikipagelisting");
+		assert_eq!(pages["data"], json_value!(["faq", "guides/cooling"]), "folders without a page of their own are not pages");
+		let disabled = wiki_pages_json(&json_value!({ "__typename": "Subreddit", "wiki": { "index": { "status": "WIKI_DISABLED" } } }), "x").unwrap();
+		assert_eq!(disabled["reason"], "WIKI_DISABLED");
+		assert!(wiki_pages_json(&json_value!({ "__typename": "UnavailableSubreddit" }), "x").is_err());
+	}
+
+	/// GraphQL has no revision history, so it must pass instead of looking
+	/// for a page called "revisions". Answered before any request is made.
+	#[test]
+	fn test_wiki_revisions_are_left_to_other_backends() {
+		for path in ["/r/rust/wiki/revisions.json?limit=3&raw_json=1", "/r/rust/wiki/revisions/index.json?raw_json=1"] {
+			assert!(futures_lite::future::block_on(json(path, false)).is_none(), "{path}");
+		}
+	}
 }
 
 static HEADING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<h([1-6])>(.*?)</h[1-6]>").unwrap());
